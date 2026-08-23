@@ -1,0 +1,998 @@
+/*
+ * ble_hid.c - BLE HID 键盘外设模块的实现（基于 ESP-IDF esp_hidd 组件）
+ *
+ * 让 ESP32 对外扮演一把 Apple Magic Keyboard A3203 的 BLE HID 键盘。
+ * 经典蓝牙那边（bt_conn）连上 Magic Keyboard 后，把翻译好的 11 字节按键
+ * 报告通过 ble_hid_keyboard_report() 转过来，这里用 esp_hidd 的 GATT Notify
+ * 发给 Mac。
+ *
+ * 【为什么用 esp_hidd】
+ * esp_hidd 会创建完整的 HID-over-GATT profile（HID / Battery / Device Info 服务），
+ * 并注入 Apple PnP ID。再配合 "PnP 来源改写为 Bluetooth SIG" + "广播用 128 位 HID UUID"，
+ * macOS 才会把它识别成 Apple 键盘并显示出来。
+ *
+ * 【广播策略】
+ * 等三个条件都满足才开广播：HID profile 已启动、广播数据已配置、扫描响应已配置。
+ * 广播包里放 128 位 HID UUID + 键盘外观；设备名放 scan response（31 字节放不下）。
+ *
+ * 【安全】
+ * 采用 Secure Connections + MITM + Bonding。为免人工介入，SEC_REQ 与 Numeric
+ * Comparison 一律自动接受（Just Works / 自动确认），配对全程无感。
+ * bond 持久化到 NVS，Mac 重连免配对。
+ */
+
+#include <string.h>
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_bt.h"
+#include "esp_bt_main.h"
+#include "esp_bt_device.h"
+#include "esp_gap_ble_api.h"
+#include "esp_gatts_api.h"
+#include "esp_hidd.h"
+#include "esp_hidd_gatts.h"
+#include "ble_hid.h"
+#include "keyboard_report.h"
+
+static const char *TAG = "ble_hid";
+
+#define BLE_HID_APP_ID 0
+#define BLE_HID_REPORT_MAP_INDEX 0
+#define BLE_HID_PNP_ID_LEN 7
+
+#define BLE_HID_DEVICE_NAME "Magic-Keyboard-Bridge"
+
+/* 电量异步写入队列的深度（只保留最新一份，电平触发） */
+#define BLE_HID_BATTERY_QUEUE_LEN 1
+/* 电量写入任务栈大小（字节） */
+#define BLE_HID_BATTERY_TASK_STACK 2048
+/* 电量写入任务优先级 */
+#define BLE_HID_BATTERY_TASK_PRIORITY 4
+
+/* ---- 运行状态（互斥锁保护） ---- */
+static SemaphoreHandle_t s_lock = NULL;
+static esp_hidd_dev_t *s_hid_dev = NULL;
+static bool s_profile_started = false;
+static bool s_adv_data_ready = false;
+static bool s_scan_rsp_ready = false;
+static bool s_adv_starting = false;
+static bool s_advertising = false;
+static bool s_connected = false;
+static bool s_authenticated = false;
+
+/* 当前连接信息与"活动目标"策略 */
+static esp_gatt_if_t s_gatts_if = ESP_GATT_IF_NONE;
+static uint16_t s_conn_id = 0;
+static char s_conn_bda[18] = "";    /* 当前连接的 Mac 的 BLE 地址 */
+static char s_active_peer[18] = ""; /* 活动目标 BLE 地址，空串=不限制 */
+static ble_hid_peer_callback_t s_peer_cb = NULL; /* 对端配对事件回调 */
+
+/* 电量与键盘 LED 状态（互斥锁保护） */
+static QueueHandle_t s_battery_queue = NULL;
+static bool s_battery_valid = false;
+static uint8_t s_battery_level = 100;
+static uint8_t s_battery_flags = 0;
+static uint8_t s_keyboard_leds = 0; /* Mac 最近一次下发的 LED 掩码（bit 1 = Caps Lock） */
+static ble_hid_keyboard_led_callback_t s_led_cb = NULL;
+static void *s_led_cb_ctx = NULL;
+
+/* 多槽位 BLE 身份隔离：
+ * 槽 0 用公共地址；槽 1/2 用派生的静态随机地址，防止旧 Mac 抢连其它槽位 */
+static bool s_identity_ready = true;
+static uint8_t s_pending_identity = 0xFF; /* 0xFF=无待切身份 */
+
+/* 把 6 字节 BLE 地址转成 "aa:bb:cc:dd:ee:ff" 字符串 */
+static void bda_to_str(const uint8_t *bda, char *buf, size_t len)
+{
+    snprintf(buf, len, "%02x:%02x:%02x:%02x:%02x:%02x",
+             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+/* 该地址是否允许连接（活动目标为空=都允许，否则只允许活动目标） */
+static bool peer_allowed(const char *bda)
+{
+    if (s_active_peer[0] == '\0') {
+        return true;
+    }
+    return strcmp(s_active_peer, bda) == 0;
+}
+
+/*
+ * 电量异步写入任务：
+ * 上游键盘的电量是状态量而非事件流，队列里永远只留最新一份（电平触发优化），
+ * 排空后续更新只取最新值，再调用 esp_hidd_dev_battery_set() 写入 BLE Battery Service。
+ * 放在独立任务里执行，避免在蓝牙事件回调里做可能阻塞的 GATT 操作。
+ */
+static void battery_task(void *arg)
+{
+    (void)arg;
+    uint8_t level;
+
+    for (;;) {
+        if (xQueueReceive(s_battery_queue, &level, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        /* 排空队列，只保留最新一份电量 */
+        uint8_t newer;
+        while (xQueueReceive(s_battery_queue, &newer, 0) == pdTRUE) {
+            level = newer;
+        }
+
+        esp_hidd_dev_t *dev = NULL;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        dev = s_hid_dev;
+        xSemaphoreGive(s_lock);
+
+        esp_err_t err = dev == NULL ? ESP_ERR_INVALID_STATE :
+            esp_hidd_dev_battery_set(dev, level);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "battery set %u%% failed: %s", level,
+                     esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "battery set to %u%%", level);
+        }
+    }
+}
+
+/* ---- 11 字节 Apple 风格键盘报告描述符（Report ID 1，输出 1 字节 LED） ---- */
+static const uint8_t keyboard_report_map[] = {
+    0x05, 0x01,       /* Usage Page (Generic Desktop) */
+    0x09, 0x06,       /* Usage (Keyboard) */
+    0xA1, 0x01,       /* Collection (Application) */
+    0x85, 0x01,       /*   Report ID (1) */
+    0x05, 0x07,       /*   Usage Page (Keyboard/Keypad) */
+    0x15, 0x00,       /*   Logical Minimum (0) */
+    0x25, 0x01,       /*   Logical Maximum (1) */
+    0x19, 0xE0,       /*   Usage Minimum (Left Control) */
+    0x29, 0xE7,       /*   Usage Maximum (Right GUI) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x95, 0x08,       /*   Report Count (8) */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) -> Byte 0: Modifiers */
+    0x95, 0x05,       /*   Report Count (5) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x05, 0x08,       /*   Usage Page (LEDs) */
+    0x19, 0x01,       /*   Usage Minimum (Num Lock) */
+    0x29, 0x05,       /*   Usage Maximum (Kana) */
+    0x91, 0x02,       /*   Output (Data, Variable, Absolute) -> Output: 5 LEDs */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x75, 0x03,       /*   Report Size (3) */
+    0x91, 0x03,       /*   Output (Constant, Variable, Absolute) -> Padding */
+    0x95, 0x08,       /*   Report Count (8) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x15, 0x00,       /*   Logical Minimum (0) */
+    0x25, 0x01,       /*   Logical Maximum (1) */
+    0x06, 0x00, 0xFF, /*   Usage Page (Apple Vendor, 0xff00) */
+    0x09, 0x03,       /*   Usage (3) */
+    0x81, 0x03,       /*   Input (Constant, Variable, Absolute) -> Byte 1: Reserved */
+    0x95, 0x06,       /*   Report Count (6) */
+    0x75, 0x08,       /*   Report Size (8) */
+    0x15, 0x00,       /*   Logical Minimum (0) */
+    0x25, 0x65,       /*   Logical Maximum (101) */
+    0x05, 0x07,       /*   Usage Page (Keyboard/Keypad) */
+    0x19, 0x00,       /*   Usage Minimum (Reserved) */
+    0x29, 0x65,       /*   Usage Maximum (Keyboard Application) */
+    0x81, 0x00,       /*   Input (Data, Array, Absolute) -> Bytes 2..7: 6-Key Array */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x15, 0x00,       /*   Logical Minimum (0) */
+    0x25, 0x01,       /*   Logical Maximum (1) */
+    0x05, 0x0C,       /*   Usage Page (Consumer) */
+    0x09, 0x00,       /*   Usage (Undefined) */
+    0x81, 0x01,       /*   Input (Constant): byte 8 bit 0 */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x06, 0x01, 0xFF, /*   Usage Page (Apple Vendor Keyboard, 0xff01) */
+    0x09, 0x03,       /*   Usage (Fn/Globe) */
+    0x81, 0x02,       /*   Input (Data, Variable): byte 8 bit 1 (Fn/Globe) */
+    0x05, 0x0C,       /*   Usage Page (Consumer) */
+    0x09, 0x00,       /*   Usage (Undefined) */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x81, 0x01,       /*   Input (Constant): byte 8 bit 2 */
+    0x0A, 0x9E, 0x01, /*   Usage (AL Terminal Lock/Screensaver, 0x019e) */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x81, 0x02,       /*   Input (Data, Variable): byte 8 bit 3 */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x75, 0x04,       /*   Report Size (4) */
+    0x81, 0x03,       /*   Input (Constant): byte 8 bits 4-7 */
+    0x06, 0x01, 0xFF, /*   Usage Page (Apple Vendor Keyboard, 0xff01) */
+    0x09, 0x20,       /*   Usage (Brightness Up): byte 9 bit 0 */
+    0x09, 0x21,       /*   Usage (Brightness Down): byte 9 bit 1 */
+    0x15, 0x00,       /*   Logical Minimum (0) */
+    0x25, 0x01,       /*   Logical Maximum (1) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x95, 0x02,       /*   Report Count (2) */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x05, 0x0C,       /*   Usage Page (Consumer) */
+    0x0A, 0x9F, 0x02, /*   Usage (AC Desktop Show All Windows): byte 9 bit 2 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x0A, 0x21, 0x02, /*   Usage (AC Search): byte 9 bit 3 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x09, 0xCF,       /*   Usage (Voice Command): byte 9 bit 4 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x05, 0x01,       /*   Usage Page (Generic Desktop) */
+    0x09, 0x9B,       /*   Usage (System Do Not Disturb): byte 9 bit 5 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x05, 0x0C,       /*   Usage Page (Consumer) */
+    0x09, 0xB4,       /*   Usage (Rewind): byte 9 bit 6 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x09, 0xCD,       /*   Usage (Play/Pause): byte 9 bit 7 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x09, 0xB3,       /*   Usage (Fast Forward): byte 10 bit 0 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x09, 0xE2,       /*   Usage (Mute): byte 10 bit 1 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x09, 0xEA,       /*   Usage (Volume Decrement): byte 10 bit 2 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x09, 0xE9,       /*   Usage (Volume Increment): byte 10 bit 3 */
+    0x81, 0x02,       /*   Input (Data, Variable, Absolute) */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x75, 0x04,       /*   Report Size (4) */
+    0x81, 0x03,       /*   Input (Constant): byte 10 bits 4-7 */
+    0xC0,             /* End Collection */
+};
+
+static esp_hid_raw_report_map_t report_maps[] = {
+    { .data = keyboard_report_map, .len = sizeof(keyboard_report_map) },
+};
+
+/* 设备配置：克隆 A3203 的 VID/PID，让 macOS 走 Apple 键盘处理路径 */
+static const esp_hid_device_config_t device_config = {
+    .vendor_id = 0x004C,
+    .product_id = 0x0320,
+    .version = 0x0314,
+    .device_name = BLE_HID_DEVICE_NAME,
+    .manufacturer_name = "Apple Inc.",
+    .serial_number = "ESP32-BLE-HID",
+    .report_maps = report_maps,
+    .report_maps_len = 1,
+};
+
+/* PnP ID 特征值（7 字节）：source=0x01(Bluetooth SIG), VID 0x004C, PID 0x0320, v0x0314 */
+static const uint8_t bluetooth_pnp_id[BLE_HID_PNP_ID_LEN] = {
+    0x01, 0x4C, 0x00, 0x20, 0x03, 0x14, 0x03,
+};
+
+/* ---- 广播 ---- */
+/* 128 位形式的 HID 服务 UUID（标准 0x1812 的 128 位基础扩展） */
+static uint8_t hid_service_uuid128[] = {
+    0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80,
+    0x00, 0x10, 0x00, 0x00, 0x12, 0x18, 0x00, 0x00,
+};
+
+static esp_ble_adv_data_t adv_data = {
+    .set_scan_rsp = false,
+    .include_name = false,
+    .include_txpower = false,
+    .min_interval = 0x0006,
+    .max_interval = 0x0010,
+    .appearance = ESP_HID_APPEARANCE_KEYBOARD,
+    .manufacturer_len = 0,
+    .p_manufacturer_data = NULL,
+    .service_data_len = 0,
+    .p_service_data = NULL,
+    .service_uuid_len = sizeof(hid_service_uuid128),
+    .p_service_uuid = hid_service_uuid128,
+    .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
+};
+
+static esp_ble_adv_data_t scan_rsp_data = {
+    .set_scan_rsp = true,
+    .include_name = true,
+    .include_txpower = false,
+    .min_interval = 0,
+    .max_interval = 0,
+    .appearance = 0,
+    .manufacturer_len = 0,
+    .p_manufacturer_data = NULL,
+    .service_data_len = 0,
+    .p_service_data = NULL,
+    .service_uuid_len = 0,
+    .p_service_uuid = NULL,
+    .flag = 0,
+};
+
+static esp_ble_adv_params_t adv_params = {
+    .adv_int_min = 0x20,
+    .adv_int_max = 0x30,
+    .adv_type = ADV_TYPE_IND,
+    .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
+    .channel_map = ADV_CHNL_ALL,
+    .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+};
+
+/* 汇总所有就绪条件，尝试开启 BLE 广播 */
+static void maybe_start_advertising(void)
+{
+    bool can_start;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    can_start = s_profile_started && s_adv_data_ready && s_scan_rsp_ready &&
+                s_identity_ready && !s_connected && !s_adv_starting &&
+                !s_advertising;
+    if (can_start) {
+        s_adv_starting = true;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (!can_start) {
+        return;
+    }
+
+    esp_err_t err = esp_ble_gap_start_advertising(&adv_params);
+    if (err != ESP_OK) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_adv_starting = false;
+        xSemaphoreGive(s_lock);
+        ESP_LOGE(TAG, "start advertising failed: %s", esp_err_to_name(err));
+    }
+}
+
+/*
+ * 更新设备名并重新配置 scan response，使名字带槽位序号（如 -1/-2/-3）生效。
+ * 名字在 scan response 里（广播包 31 字节放不下），改完必须重新 config 才随包发出；
+ * 先把 s_scan_rsp_ready 置 false，靠 SCAN_RSP_DATA_SET_COMPLETE_EVT 重新评估广播，
+ * 避免旧名字的包在新名字就绪前被广播出去。
+ */
+static void apply_slot_device_name(uint8_t slot)
+{
+    char name[48];
+    snprintf(name, sizeof(name), "%s-%u", BLE_HID_DEVICE_NAME, slot + 1);
+
+    esp_err_t err = esp_ble_gap_set_device_name(name);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "set device name failed: %s", esp_err_to_name(err));
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_scan_rsp_ready = false;
+    xSemaphoreGive(s_lock);
+    err = esp_ble_gap_config_adv_data(&scan_rsp_data);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "reconfig scan rsp failed: %s", esp_err_to_name(err));
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_scan_rsp_ready = true;
+        xSemaphoreGive(s_lock);
+    }
+    ESP_LOGI(TAG, "Device name set to %s", name);
+}
+
+/*
+ * 切换本机 BLE 身份到指定槽位：
+ *   - 槽 0：公共地址（PUBLIC）
+ *   - 槽 1/2：以芯片基础 MAC 确定性派生的静态随机地址（RANDOM）
+ * 随机地址：最高 2 位置为 11b（静态地址规范），最低字节与 (0x40+槽位) 异或，
+ * 三个槽位是三个物理隔离的键盘，旧 Mac 不会抢连其它槽位。
+ */
+static void do_identity_switch(uint8_t slot)
+{
+    esp_bd_addr_t random_address;
+
+    /* 若正在广播，先停掉（ADV_STOP 完成事件会重新评估，不会在新身份就绪前误开） */
+    bool advertising;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    advertising = s_advertising;
+    xSemaphoreGive(s_lock);
+    if (advertising) {
+        esp_ble_gap_stop_advertising();
+    }
+
+    /* 设备名带上槽位序号，并重配 scan response */
+    apply_slot_device_name(slot);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_pending_identity = 0xFF;
+    if (slot == 0) {
+        adv_params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+        s_identity_ready = true;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Local identity: slot 0 (PUBLIC)");
+        maybe_start_advertising();
+        return;
+    }
+
+    const uint8_t *base = esp_bt_dev_get_address();
+    if (base == NULL) {
+        s_identity_ready = true;
+        xSemaphoreGive(s_lock);
+        ESP_LOGE(TAG, "get base MAC failed, keep current identity");
+        maybe_start_advertising();
+        return;
+    }
+    memcpy(random_address, base, ESP_BD_ADDR_LEN);
+    random_address[0] = (random_address[0] & 0x3fU) | 0xc0U;
+    random_address[5] ^= (uint8_t)(0x40U + slot);
+    adv_params.own_addr_type = BLE_ADDR_TYPE_RANDOM;
+    s_identity_ready = false;
+    xSemaphoreGive(s_lock);
+
+    ESP_LOGI(TAG, "Local identity: slot %u (RANDOM %02x:%02x:%02x:%02x:%02x:%02x)",
+             slot, random_address[0], random_address[1], random_address[2],
+             random_address[3], random_address[4], random_address[5]);
+    esp_err_t err = esp_ble_gap_set_rand_addr(random_address);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "set rand addr failed: %s", esp_err_to_name(err));
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_identity_ready = true;
+        xSemaphoreGive(s_lock);
+        maybe_start_advertising();
+    }
+}
+
+/*
+ * 切换到指定槽位：断开当前连接 → 换成本槽位的 BLE 身份。
+ * 连接断开后（或本就没连接）才真正换身份，避免旧身份下改地址出错。
+ */
+esp_err_t ble_hid_switch_slot(uint8_t slot)
+{
+    if (s_lock == NULL || slot >= 3) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    bool connected;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    connected = s_connected;
+    s_pending_identity = slot;
+    xSemaphoreGive(s_lock);
+
+    ESP_LOGI(TAG, "Switching to slot %u", slot);
+    if (connected) {
+        ble_hid_disconnect(); /* DISCONNECT 事件里会执行身份切换 */
+    } else {
+        do_identity_switch(slot);
+    }
+    return ESP_OK;
+}
+
+/*
+ * 把 PnP ID 的来源字节从 esp_hidd 默认的 USB(0x02) 改写为 Bluetooth SIG(0x01)。
+ * macOS 对 USB 来源与 Bluetooth SIG 来源的键盘处理路径不同，只有 Bluetooth SIG
+ * 来源才会加载原生 AppleHIDKeyboardEventDriverV2（AppleVendorSupported=Yes、
+ * SupportsGlobeKey=Yes）。在 GATT 属性表创建完成事件里动态改写。
+ */
+static void rewrite_pnp_id_source(const esp_ble_gatts_cb_param_t *param)
+{
+    if (param->add_attr_tab.status != ESP_GATT_OK ||
+            param->add_attr_tab.svc_uuid.len != ESP_UUID_LEN_16 ||
+            param->add_attr_tab.svc_uuid.uuid.uuid16 != ESP_GATT_UUID_DEVICE_INFO_SVC) {
+        return;
+    }
+    for (uint16_t i = 0; i < param->add_attr_tab.num_handle; ++i) {
+        uint16_t length = 0;
+        const uint8_t *value = NULL;
+        esp_gatt_status_t status = esp_ble_gatts_get_attr_value(
+            param->add_attr_tab.handles[i], &length, &value);
+        if (status != ESP_GATT_OK || length != BLE_HID_PNP_ID_LEN ||
+                value == NULL ||
+                memcmp(&value[1], &bluetooth_pnp_id[1], BLE_HID_PNP_ID_LEN - 1) != 0) {
+            continue;
+        }
+        esp_ble_gatts_set_attr_value(param->add_attr_tab.handles[i],
+                                     BLE_HID_PNP_ID_LEN,
+                                     (uint8_t *)bluetooth_pnp_id);
+        ESP_LOGI(TAG, "PnP ID rewritten to Bluetooth SIG source (Apple VID/PID)");
+        break;
+    }
+}
+
+/* GATTS 事件回调：转发给 esp_hidd，顺带改写 PnP 来源、执行活动目标策略 */
+static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
+                     esp_ble_gatts_cb_param_t *param)
+{
+    if (event == ESP_GATTS_CREAT_ATTR_TAB_EVT) {
+        rewrite_pnp_id_source(param);
+    }
+
+    if (event == ESP_GATTS_CONNECT_EVT) {
+        char bda[18];
+        bda_to_str(param->connect.remote_bda, bda, sizeof(bda));
+
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_gatts_if = gatts_if;
+        s_conn_id = param->connect.conn_id;
+        snprintf(s_conn_bda, sizeof(s_conn_bda), "%s", bda);
+        bool allowed = peer_allowed(bda);
+        xSemaphoreGive(s_lock);
+
+        if (!allowed) {
+            ESP_LOGW(TAG, "Peer %s not allowed (active=%s), disconnecting",
+                     bda, s_active_peer);
+            esp_ble_gatts_close(gatts_if, param->connect.conn_id);
+        } else {
+            ESP_LOGI(TAG, "BLE peer connected: %s", bda);
+        }
+    } else if (event == ESP_GATTS_DISCONNECT_EVT) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_conn_bda[0] = '\0';
+        xSemaphoreGive(s_lock);
+    }
+
+    esp_hidd_gatts_event_handler(event, gatts_if, param);
+}
+
+/* BLE GAP 事件回调：广播就绪与安全配对 */
+static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_adv_data_ready = param->adv_data_cmpl.status == ESP_BT_STATUS_SUCCESS;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "adv data configured, status=0x%02x",
+                 param->adv_data_cmpl.status);
+        maybe_start_advertising();
+        break;
+
+    case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_scan_rsp_ready = param->scan_rsp_data_cmpl.status == ESP_BT_STATUS_SUCCESS;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "scan rsp configured, status=0x%02x",
+                 param->scan_rsp_data_cmpl.status);
+        maybe_start_advertising();
+        break;
+
+    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_adv_starting = false;
+        s_advertising = param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Advertising %s", s_advertising ? "started" : "start failed");
+        break;
+
+    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_adv_starting = false;
+        s_advertising = false;
+        xSemaphoreGive(s_lock);
+        /* 停止可能是为了切换身份，重新评估是否开广播 */
+        maybe_start_advertising();
+        break;
+
+    case ESP_GAP_BLE_SET_STATIC_RAND_ADDR_EVT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_identity_ready = param->set_rand_addr_cmpl.status == ESP_BT_STATUS_SUCCESS;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Static rand addr set, status=0x%02x",
+                 param->set_rand_addr_cmpl.status);
+        maybe_start_advertising();
+        break;
+
+    case ESP_GAP_BLE_SEC_REQ_EVT: {
+        /* Mac 请求加密/配对：只有活动目标允许，其余拒绝 */
+        char bda[18];
+        bda_to_str(param->ble_security.ble_req.bd_addr, bda, sizeof(bda));
+        bool allowed;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        allowed = peer_allowed(bda);
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Security request from %s: %s", bda, allowed ? "accept" : "reject");
+        esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, allowed);
+        break;
+    }
+
+    case ESP_GAP_BLE_NC_REQ_EVT: {
+        /* Numeric Comparison 数字比对：只对活动目标自动确认 */
+        char bda[18];
+        bda_to_str(param->ble_security.key_notif.bd_addr, bda, sizeof(bda));
+        bool allowed;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        allowed = peer_allowed(bda);
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Numeric comparison from %s (%06u): %s", bda,
+                 (unsigned)param->ble_security.key_notif.passkey,
+                 allowed ? "auto-accept" : "reject");
+        esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr, allowed);
+        break;
+    }
+
+    case ESP_GAP_BLE_PASSKEY_NOTIF_EVT:
+        ESP_LOGI(TAG, "Passkey notify: %06u",
+                 (unsigned)param->ble_security.key_notif.passkey);
+        break;
+
+    case ESP_GAP_BLE_AUTH_CMPL_EVT:
+        if (param->ble_security.auth_cmpl.success) {
+            char bda[18];
+            bda_to_str(param->ble_security.auth_cmpl.bd_addr, bda, sizeof(bda));
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_authenticated = true;
+            ble_hid_peer_callback_t cb = s_peer_cb;
+            xSemaphoreGive(s_lock);
+            ESP_LOGI(TAG, "Pairing complete with %s, bond stored", bda);
+            if (cb != NULL) {
+                cb(bda, true);
+            }
+        } else {
+            ESP_LOGW(TAG, "Pairing failed, reason: 0x%02x",
+                     param->ble_security.auth_cmpl.fail_reason);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* esp_hidd 事件回调 */
+static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
+                    void *event_data)
+{
+    (void)handler_args;
+    (void)base;
+    esp_hidd_event_t event = (esp_hidd_event_t)id;
+    esp_hidd_event_data_t *param = event_data;
+
+    switch (event) {
+    case ESP_HIDD_START_EVENT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_profile_started = true;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "HID profile started");
+        maybe_start_advertising();
+        break;
+
+    case ESP_HIDD_CONNECT_EVENT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_connected = true;
+        s_advertising = false;
+        s_authenticated = false;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Mac connected");
+        break;
+
+    case ESP_HIDD_PROTOCOL_MODE_EVENT:
+        ESP_LOGI(TAG, "Protocol mode set: %s",
+                 esp_hid_protocol_mode_str(param->protocol_mode.protocol_mode));
+        break;
+
+    case ESP_HIDD_OUTPUT_EVENT:
+        /* Mac 下发 Output 报告（如 Caps Lock 状态）：解析 LED 掩码并回调，
+         * 由上层转发给上游 Magic Keyboard 写回实体指示灯 */
+        {
+            uint8_t leds = 0;
+            bool decoded = keyboard_led_report_decode(param->output.report_id,
+                                                      param->output.data,
+                                                      param->output.length,
+                                                      &leds);
+            ble_hid_keyboard_led_callback_t cb = NULL;
+            void *ctx = NULL;
+            if (decoded) {
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                s_keyboard_leds = leds;
+                cb = s_led_cb;
+                ctx = s_led_cb_ctx;
+                xSemaphoreGive(s_lock);
+            }
+            {
+                char hex[64] = "";
+                size_t n = param->output.length;
+                if (n > 31) {
+                    n = 31;
+                }
+                for (size_t i = 0; i < n; i++) {
+                    size_t o = strlen(hex);
+                    snprintf(hex + o, sizeof(hex) - o, "%02x ", param->output.data[i]);
+                }
+                ESP_LOGI(TAG, "Output report (rid=%u): %s parsed=%u leds=0x%02x",
+                         param->output.report_id, hex, decoded, leds);
+            }
+            if (decoded && cb != NULL) {
+                cb(leds, ctx);
+            }
+        }
+        break;
+
+    case ESP_HIDD_DISCONNECT_EVENT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_connected = false;
+        s_authenticated = false;
+        s_keyboard_leds = 0;
+        uint8_t pending = s_pending_identity;
+        ble_hid_keyboard_led_callback_t cb = s_led_cb;
+        void *ctx = s_led_cb_ctx;
+        xSemaphoreGive(s_lock);
+        /* Mac 断开：清掉上游键盘的指示灯（Caps Lock 复位） */
+        if (cb != NULL) {
+            cb(0, ctx);
+        }
+        ESP_LOGI(TAG, "Mac disconnected");
+        if (pending != 0xFF) {
+            /* 切换槽位时挂了待切身份：现在连接已断，安全地换身份 */
+            do_identity_switch(pending);
+        } else {
+            maybe_start_advertising();
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+/*
+ * 把一帧 11 字节键盘报告通过 GATT Notify 发给当前连接的 Mac。
+ * 调用方：esp_hidh 事件任务（bt_conn 的 HID INPUT 回调转发过来）。
+ * 只在已连接且已认证时发送，否则静默丢弃。
+ */
+void ble_hid_keyboard_report(const uint8_t report[BLE_HID_KEYBOARD_REPORT_LEN])
+{
+    if (report == NULL || s_hid_dev == NULL || s_lock == NULL) {
+        return;
+    }
+
+    bool can_send;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    can_send = s_connected && s_authenticated;
+    xSemaphoreGive(s_lock);
+
+    if (!can_send) {
+        return;
+    }
+
+    esp_err_t ret = esp_hidd_dev_input_set(s_hid_dev, BLE_HID_REPORT_MAP_INDEX,
+                                           /*report_id=*/1,
+                                           (uint8_t *)report,
+                                           BLE_HID_KEYBOARD_REPORT_LEN);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "input set failed: %s", esp_err_to_name(ret));
+    }
+}
+
+/* 初始化 BLE HID 键盘外设（必须在 Bluedroid 启用之后调用） */
+esp_err_t ble_hid_init(void)
+{
+    if (s_lock == NULL) {
+        s_lock = xSemaphoreCreateMutex();
+        if (s_lock == NULL) {
+            ESP_LOGE(TAG, "Create lock failed");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    /* 电量异步写入队列必须早于蓝牙回调创建，保证连接后事件到达时可用 */
+    if (s_battery_queue == NULL) {
+        s_battery_queue = xQueueCreate(BLE_HID_BATTERY_QUEUE_LEN,
+                                       sizeof(uint8_t));
+        if (s_battery_queue == NULL) {
+            ESP_LOGE(TAG, "Create battery queue failed");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    /* 注册 GAP / GATTS 回调 */
+    esp_err_t ret = esp_ble_gap_register_callback(ble_gap_cb);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "gap callback register failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    ret = esp_ble_gatts_register_callback(gatts_cb);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "gatts callback register failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    /* ---- SMP 安全参数：Secure Connections + MITM + Bonding ---- */
+    esp_ble_auth_req_t auth = ESP_LE_AUTH_REQ_SC_MITM_BOND;
+    ret = esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth, sizeof(auth));
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "set authen req failed: %s", esp_err_to_name(ret));
+    }
+    esp_ble_io_cap_t io_cap = ESP_IO_CAP_IO;
+    ret = esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &io_cap, sizeof(io_cap));
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "set io cap failed: %s", esp_err_to_name(ret));
+    }
+    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    ret = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(init_key));
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "set init key failed: %s", esp_err_to_name(ret));
+    }
+    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    ret = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(rsp_key));
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "set rsp key failed: %s", esp_err_to_name(ret));
+    }
+    uint8_t key_size = 16;
+    ret = esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(key_size));
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "set max key size failed: %s", esp_err_to_name(ret));
+    }
+
+    /* 广播设备名与广播/扫描响应数据 */
+    ret = esp_ble_gap_set_device_name(BLE_HID_DEVICE_NAME);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "set device name failed: %s", esp_err_to_name(ret));
+    }
+    ret = esp_ble_gap_config_adv_data(&adv_data);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "set adv data failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    ret = esp_ble_gap_config_adv_data(&scan_rsp_data);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "set scan rsp failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    /* 初始化 ESP-IDF HID Device 组件（BLE 传输） */
+    ret = esp_hidd_dev_init(&device_config, ESP_HID_TRANSPORT_BLE,
+                            hidd_cb, &s_hid_dev);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_hidd_dev_init failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    /* 初始电量 100%（还没拿到真实电量前的兜底值，拿到后立即被覆盖） */
+    ret = esp_hidd_dev_battery_set(s_hid_dev, 100);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "battery set failed: %s", esp_err_to_name(ret));
+    }
+
+    /* 启动电量异步写入任务 */
+    if (xTaskCreate(battery_task, "ble_battery", BLE_HID_BATTERY_TASK_STACK,
+                    NULL, BLE_HID_BATTERY_TASK_PRIORITY, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Create battery task failed");
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "BLE HID keyboard initialized");
+    return ESP_OK;
+}
+
+/* 设置活动目标连接策略；切换时主动断开当前连接的其它 Mac */
+esp_err_t ble_hid_set_active_peer(const char *bda)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    bool need_disconnect = false;
+    esp_gatt_if_t gatts_if = ESP_GATT_IF_NONE;
+    uint16_t conn_id = 0;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(s_active_peer, sizeof(s_active_peer), "%s", bda ? bda : "");
+    /* 已连接且当前对端不是新活动目标 → 断开，让新目标能连上来 */
+    if (s_connected && s_active_peer[0] != '\0' &&
+            strcmp(s_active_peer, s_conn_bda) != 0) {
+        need_disconnect = true;
+        gatts_if = s_gatts_if;
+        conn_id = s_conn_id;
+    }
+    xSemaphoreGive(s_lock);
+
+    ESP_LOGI(TAG, "Active peer set to %s", s_active_peer[0] ? s_active_peer : "(any)");
+    if (need_disconnect) {
+        ESP_LOGI(TAG, "Active peer changed, disconnecting current Mac");
+        esp_ble_gatts_close(gatts_if, conn_id);
+    }
+    return ESP_OK;
+}
+
+void ble_hid_get_connected_peer(char *bda_out, size_t len)
+{
+    if (bda_out == NULL || len == 0 || s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(bda_out, len, "%s", s_conn_bda);
+    xSemaphoreGive(s_lock);
+}
+
+esp_err_t ble_hid_disconnect(void)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    bool connected = false;
+    esp_gatt_if_t gatts_if = ESP_GATT_IF_NONE;
+    uint16_t conn_id = 0;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    connected = s_connected;
+    gatts_if = s_gatts_if;
+    conn_id = s_conn_id;
+    xSemaphoreGive(s_lock);
+
+    if (!connected || gatts_if == ESP_GATT_IF_NONE) {
+        return ESP_OK; /* 本来就没连着 */
+    }
+
+    ESP_LOGI(TAG, "Forcing disconnect of current Mac");
+    return esp_ble_gatts_close(gatts_if, conn_id);
+}
+
+bool ble_hid_is_connected(void)
+{
+    bool connected = false;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        connected = s_connected;
+        xSemaphoreGive(s_lock);
+    }
+    return connected;
+}
+
+esp_err_t ble_hid_peer_callback_set(ble_hid_peer_callback_t callback)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_peer_cb = callback;
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+/* 把上游真实电量异步写入 BLE Battery Service */
+esp_err_t ble_hid_battery_update(uint8_t level, uint8_t flags)
+{
+    if (s_lock == NULL || s_battery_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (level > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* 电量是电平状态，队列只保留最新一份 */
+    if (xQueueOverwrite(s_battery_queue, &level) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_battery_valid = true;
+    s_battery_level = level;
+    s_battery_flags = flags;
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+bool ble_hid_get_battery(uint8_t *level_out, uint8_t *flags_out)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    bool valid;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    valid = s_battery_valid;
+    if (level_out != NULL) {
+        *level_out = s_battery_level;
+    }
+    if (flags_out != NULL) {
+        *flags_out = s_battery_flags;
+    }
+    xSemaphoreGive(s_lock);
+    return valid;
+}
+
+esp_err_t ble_hid_keyboard_led_callback_set(ble_hid_keyboard_led_callback_t callback,
+                                            void *context)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_led_cb = callback;
+    s_led_cb_ctx = context;
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+void ble_hid_get_keyboard_leds(uint8_t *leds_out)
+{
+    if (leds_out == NULL || s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *leds_out = s_keyboard_leds;
+    xSemaphoreGive(s_lock);
+}

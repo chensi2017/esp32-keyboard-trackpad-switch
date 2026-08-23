@@ -1,0 +1,11 @@
+menu "WiFi Control"
+
+    config WIFI_SSID
+        string "Router SSID (要连接的路由器名字)"
+        default "my-router"
+
+    config WIFI_PASSWORD
+        string "Router Password"
+        default ""
+
+endmenu
