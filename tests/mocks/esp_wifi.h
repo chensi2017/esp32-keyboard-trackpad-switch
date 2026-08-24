@@ -25,6 +25,12 @@ typedef enum {
 } wifi_mode_t;
 
 typedef enum {
+    WIFI_PS_NONE,
+    WIFI_PS_MIN_MODEM,
+    WIFI_PS_MAX_MODEM,
+} wifi_ps_type_t;
+
+typedef enum {
     WIFI_IF_STA = 0,
 } wifi_interface_t;
 
@@ -71,6 +77,12 @@ static inline esp_err_t esp_wifi_set_config(wifi_interface_t interface, wifi_con
 
 static inline esp_err_t esp_wifi_start(void)
 {
+    return ESP_OK;
+}
+
+static inline esp_err_t esp_wifi_set_ps(wifi_ps_type_t type)
+{
+    (void)type;
     return ESP_OK;
 }
 

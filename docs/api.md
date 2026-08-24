@@ -170,6 +170,7 @@
   "active_slot": 1,
   "ble_connected": true,
   "ble_peer": "f8:ff:c2:11:22:33",
+  "last_disconnect_reason": "0x08 (Connection Timeout)",
   "battery_valid": true,
   "battery_level": 85,
   "battery_flags": 0,
@@ -187,6 +188,7 @@
 | `active_slot` | number | 当前活动槽位，`-1` = 不限制，`0..2` = 具体槽位 |
 | `ble_connected` | boolean | 下游 BLE 是否已连接：`true` / `false` |
 | `ble_peer` | string | 已连接的 Mac 的 BLE 地址（未连接为空串） |
+| `last_disconnect_reason` | string | 最近一次 BLE 断开原因（如 `0x08 (Connection Timeout)`，未断开过为 `none`） |
 | `battery_valid` | boolean | 电池信息是否有效：`true` / `false` |
 | `battery_level` | number | 电池电量百分比（0-100） |
 | `battery_flags` | number | 电池标志（位掩码） |
@@ -197,6 +199,23 @@
 ```json
 {
   "state": "unknown"
+}
+```
+
+---
+
+## POST /status/reset
+
+清除并重置 BLE 最近一次断开原因记录（恢复为 `none`）。
+
+**请求体**：无
+
+**成功响应**：`200 OK`
+
+```json
+{
+  "status": "ok",
+  "last_disconnect_reason": "none"
 }
 ```
 

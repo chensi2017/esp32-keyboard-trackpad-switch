@@ -352,6 +352,10 @@ static esp_err_t handle_status(httpd_req_t *req)
     uint8_t keyboard_leds = 0;
     ble_hid_get_keyboard_leds(&keyboard_leds);
 
+    uint16_t disc_reason = 0;
+    char disc_str[64] = "none";
+    ble_hid_get_disconnect_info(&disc_reason, disc_str, sizeof(disc_str));
+
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send_chunk(req, "{", HTTPD_RESP_USE_STRLEN);
     field_str(req, "state", s, 1);
@@ -360,12 +364,23 @@ static esp_err_t handle_status(httpd_req_t *req)
     field_int(req, "active_slot", (int)active_slot, 0);
     field_bool(req, "ble_connected", ble_hid_is_connected(), 0);
     field_str(req, "ble_peer", ble_peer, 0);
+    field_str(req, "last_disconnect_reason", disc_str, 0);
     field_bool(req, "battery_valid", battery_valid, 0);
     field_int(req, "battery_level", (int)battery_level, 0);
     field_int(req, "battery_flags", (int)battery_flags, 0);
     field_int(req, "keyboard_leds", (int)keyboard_leds, 0);
     httpd_resp_send_chunk(req, "}", HTTPD_RESP_USE_STRLEN);
     httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+/* POST /status/reset：清除并重置最近一次断开原因记录 */
+static esp_err_t handle_status_reset(httpd_req_t *req)
+{
+    ble_hid_reset_disconnect_info();
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"ok\",\"last_disconnect_reason\":\"none\"}");
     return ESP_OK;
 }
 
@@ -576,6 +591,14 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    /* 开启 Wi-Fi 最小 Modem Sleep，在无 HTTP 请求时让出 2.4GHz 射频以降低对蓝牙的干扰 */
+    esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (ps_err != ESP_OK) {
+        ESP_LOGW(TAG, "Set wifi ps mode failed: %s", esp_err_to_name(ps_err));
+    } else {
+        ESP_LOGI(TAG, "Wi-Fi Modem Sleep enabled (WIFI_PS_MIN_MODEM)");
+    }
     /* 连接动作放在事件回调 WIFI_EVENT_STA_START 里做，保证时机正确 */
 }
 
@@ -619,6 +642,11 @@ static esp_err_t start_webserver(void)
     uri.method = HTTP_GET;
     uri.handler = handle_status;
     uri.uri = "/status";
+    httpd_register_uri_handler(s_httpd, &uri);
+
+    uri.method = HTTP_POST;
+    uri.handler = handle_status_reset;
+    uri.uri = "/status/reset";
     httpd_register_uri_handler(s_httpd, &uri);
 
     uri.method = HTTP_GET;

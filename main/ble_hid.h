@@ -63,6 +63,19 @@ void ble_hid_get_connected_peer(char *bda_out, size_t len);
 /* 是否已有 Mac 连接（供 HTTP 状态查询） */
 bool ble_hid_is_connected(void);
 
+/*
+ * 取最近一次 Mac BLE 断开的原因（供 HTTP 状态与排查使用）。
+ * reason_code: 底层 HCI/GATT 断开错误码（如 0x08 超时、0x13 远端用户主动断开）
+ * reason_str_out: 格式化可读描述字符串（如 "0x08 (Connection Timeout)"，未断开过为 "none"）
+ */
+void ble_hid_get_disconnect_info(uint16_t *reason_code, char *reason_str_out,
+                                 size_t max_len);
+
+/*
+ * 清除并重置 Mac BLE 最近一次断开原因记录（恢复为 "none"）。
+ */
+void ble_hid_reset_disconnect_info(void);
+
 /* 主动断开当前已连接的 Mac（空出唯一连接槽位），保持广播继续 */
 esp_err_t ble_hid_disconnect(void);
 

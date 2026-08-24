@@ -23,6 +23,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <inttypes.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -68,9 +69,14 @@ static bool s_authenticated = false;
 /* 当前连接信息与"活动目标"策略 */
 static esp_gatt_if_t s_gatts_if = ESP_GATT_IF_NONE;
 static uint16_t s_conn_id = 0;
-static char s_conn_bda[18] = "";    /* 当前连接的 Mac 的 BLE 地址 */
-static char s_active_peer[18] = ""; /* 活动目标 BLE 地址，空串=不限制 */
+static esp_bd_addr_t s_conn_raw_bda = { 0 }; /* 当前连接的 Mac 原始 6 字节地址 */
+static char s_conn_bda[18] = "";             /* 当前连接的 Mac 的 BLE 地址 */
+static char s_active_peer[18] = "";          /* 活动目标 BLE 地址，空串=不限制 */
 static ble_hid_peer_callback_t s_peer_cb = NULL; /* 对端配对事件回调 */
+
+/* 断连诊断 */
+static uint16_t s_last_disconnect_reason = 0;
+static char s_last_disconnect_reason_str[64] = "none";
 
 /* 电量与键盘 LED 状态（互斥锁保护） */
 static QueueHandle_t s_battery_queue = NULL;
@@ -91,6 +97,21 @@ static void bda_to_str(const uint8_t *bda, char *buf, size_t len)
 {
     snprintf(buf, len, "%02x:%02x:%02x:%02x:%02x:%02x",
              bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+/* 把 HCI/GATT 断开原因代码转为可读描述 */
+static const char *gatt_disconnect_reason_str(uint16_t reason)
+{
+    switch (reason) {
+    case 0x08: return "Connection Timeout (0x08)";
+    case 0x13: return "Remote User Terminated (0x13)";
+    case 0x16: return "Local Host Terminated (0x16)";
+    case 0x22: return "LMP Response Timeout (0x22)";
+    case 0x28: return "Instant Passed (0x28)";
+    case 0x3e: return "Connection Failed to Establish (0x3e)";
+    case 0x0100: return "Connection Cancel (0x100)";
+    default: return "Other";
+    }
 }
 
 
@@ -474,6 +495,48 @@ static void rewrite_pnp_id_source(const esp_ble_gatts_cb_param_t *param)
     }
 }
 
+/*
+ * BLE 连接参数更新任务：
+ * 连上后等待 1.5 秒（避开 SMP 配对加密与 GATT 服务发现冲突），向 Mac 申请 Apple 官方规范参数：
+ * - 连接间隔: 11.25ms ~ 15.00ms
+ * - 延迟: 0
+ * - 监督超时: 6000ms (6.0s)
+ * 宽容的 6 秒超时能大幅降低因 2.4GHz 偶发丢包引发的意外断连。
+ */
+static void conn_param_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(1500));
+
+    esp_ble_conn_update_params_t conn_params;
+    memset(&conn_params, 0, sizeof(conn_params));
+
+    bool connected = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    connected = s_connected;
+    if (connected) {
+        memcpy(conn_params.bda, s_conn_raw_bda, ESP_BD_ADDR_LEN);
+    }
+    xSemaphoreGive(s_lock);
+
+    if (connected) {
+        conn_params.min_int = 0x0009; /* 9 * 1.25ms = 11.25ms */
+        conn_params.max_int = 0x000C; /* 12 * 1.25ms = 15.00ms */
+        conn_params.latency = 0;
+        conn_params.timeout = 600;    /* 600 * 10ms = 6000ms (6.0s) */
+
+        esp_err_t err = esp_ble_gap_update_conn_params(&conn_params);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Request conn params update failed: %s",
+                     esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "Requested Apple-spec conn params: interval 11.25-15ms, latency 0, timeout 6000ms");
+        }
+    }
+
+    vTaskDelete(NULL);
+}
+
 /* GATTS 事件回调：转发给 esp_hidd，顺带改写 PnP 来源、执行活动目标策略 */
 static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                      esp_ble_gatts_cb_param_t *param)
@@ -489,14 +552,29 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_gatts_if = gatts_if;
         s_conn_id = param->connect.conn_id;
+        memcpy(s_conn_raw_bda, param->connect.remote_bda, ESP_BD_ADDR_LEN);
         snprintf(s_conn_bda, sizeof(s_conn_bda), "%s", bda);
         xSemaphoreGive(s_lock);
 
         ESP_LOGI(TAG, "BLE peer connected: %s", bda);
     } else if (event == ESP_GATTS_DISCONNECT_EVT) {
+        uint16_t reason = (uint16_t)param->disconnect.reason;
+        const char *desc = gatt_disconnect_reason_str(reason);
+        bool was_connected = false;
+
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        was_connected = (s_conn_bda[0] != '\0');
         s_conn_bda[0] = '\0';
+        s_last_disconnect_reason = reason;
+        if (reason != 0) {
+            snprintf(s_last_disconnect_reason_str, sizeof(s_last_disconnect_reason_str),
+                     "0x%02x (%s)", reason, desc);
+        }
         xSemaphoreGive(s_lock);
+
+        if (was_connected) {
+            ESP_LOGW(TAG, "BLE peer disconnected, reason=0x%02x (%s)", reason, desc);
+        }
     }
 
     esp_hidd_gatts_event_handler(event, gatts_if, param);
@@ -548,6 +626,14 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
         ESP_LOGI(TAG, "Static rand addr set, status=0x%02x",
                  param->set_rand_addr_cmpl.status);
         maybe_start_advertising();
+        break;
+
+    case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+        ESP_LOGI(TAG, "Conn params updated: status=0x%02x, int=%.2fms, latency=%u, timeout=%ums",
+                 param->update_conn_params.status,
+                 param->update_conn_params.conn_int * 1.25f,
+                 (unsigned)param->update_conn_params.latency,
+                 (unsigned)param->update_conn_params.timeout * 10);
         break;
 
     case ESP_GAP_BLE_SEC_REQ_EVT: {
@@ -622,6 +708,9 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
         s_authenticated = false;
         xSemaphoreGive(s_lock);
         ESP_LOGI(TAG, "Mac connected");
+        if (xTaskCreate(conn_param_task, "ble_conn_prm", 2048, NULL, 5, NULL) != pdPASS) {
+            ESP_LOGW(TAG, "Create conn param task failed");
+        }
         break;
 
     case ESP_HIDD_PROTOCOL_MODE_EVENT:
@@ -881,6 +970,37 @@ bool ble_hid_is_connected(void)
         xSemaphoreGive(s_lock);
     }
     return connected;
+}
+
+void ble_hid_get_disconnect_info(uint16_t *reason_code, char *reason_str_out,
+                                 size_t max_len)
+{
+    if (s_lock == NULL) {
+        if (reason_code != NULL) *reason_code = 0;
+        if (reason_str_out != NULL && max_len > 0) snprintf(reason_str_out, max_len, "none");
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (reason_code != NULL) {
+        *reason_code = s_last_disconnect_reason;
+    }
+    if (reason_str_out != NULL && max_len > 0) {
+        snprintf(reason_str_out, max_len, "%s", s_last_disconnect_reason_str);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void ble_hid_reset_disconnect_info(void)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_last_disconnect_reason = 0;
+    snprintf(s_last_disconnect_reason_str, sizeof(s_last_disconnect_reason_str), "none");
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "Disconnect reason reset");
 }
 
 esp_err_t ble_hid_peer_callback_set(ble_hid_peer_callback_t callback)

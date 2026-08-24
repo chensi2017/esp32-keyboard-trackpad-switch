@@ -162,3 +162,19 @@ void ble_hid_get_keyboard_leds(uint8_t *leds_out)
 {
     if (leds_out) *leds_out = g_mock_bt.keyboard_leds;
 }
+
+void ble_hid_get_disconnect_info(uint16_t *reason_code, char *reason_str_out,
+                                 size_t max_len)
+{
+    if (reason_code) *reason_code = g_mock_bt.last_disconnect_reason;
+    if (reason_str_out && max_len > 0) {
+        snprintf(reason_str_out, max_len, "%s",
+                 g_mock_bt.last_disconnect_reason_str[0] ? g_mock_bt.last_disconnect_reason_str : "none");
+    }
+}
+
+void ble_hid_reset_disconnect_info(void)
+{
+    g_mock_bt.last_disconnect_reason = 0;
+    g_mock_bt.last_disconnect_reason_str[0] = '\0';
+}

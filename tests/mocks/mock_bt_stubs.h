@@ -28,6 +28,8 @@ typedef struct {
     uint8_t battery_flags;
     bool battery_valid;
     uint8_t keyboard_leds;
+    uint16_t last_disconnect_reason;
+    char last_disconnect_reason_str[64];
 } mock_bt_state_t;
 
 extern mock_bt_state_t g_mock_bt;

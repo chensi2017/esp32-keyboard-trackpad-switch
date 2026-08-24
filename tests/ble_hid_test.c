@@ -143,6 +143,26 @@ int main(void)
 
     assert(ble_hid_disconnect() == ESP_OK);
 
+    /* =========================================================================
+     * 8. 断连原因查询与重置接口测试
+     * ========================================================================= */
+    uint16_t reason_code = 0xFFFF;
+    char reason_str[64] = "";
+    ble_hid_get_disconnect_info(&reason_code, reason_str, sizeof(reason_str));
+    assert(reason_code == 0);
+    assert(strcmp(reason_str, "none") == 0);
+
+    /* 支持各指针为空的健壮性调用 */
+    ble_hid_get_disconnect_info(NULL, NULL, 0);
+
+    /* 重置断连原因测试 */
+    ble_hid_reset_disconnect_info();
+    reason_code = 0xFFFF;
+    reason_str[0] = '\0';
+    ble_hid_get_disconnect_info(&reason_code, reason_str, sizeof(reason_str));
+    assert(reason_code == 0);
+    assert(strcmp(reason_str, "none") == 0);
+
     printf("ble_hid_test: all tests passed\n");
     return 0;
 }

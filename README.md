@@ -249,6 +249,7 @@ curl -X POST http://192.168.1.123/slots/activate -d '{"slot":2}'
 | `/connect` | POST | `{"bda":"4c:82:0c:1c:60:6d"}` | 连接指定的经典蓝牙键盘 |
 | `/disconnect` | POST | 无 | 断开当前上游键盘连接 |
 | `/status` | GET | 无 | 查询整体状态（连接状态、电量、当前槽位等） |
+| `/status/reset` | POST | 无 | 清除重置最近一次断开原因记录（恢复为 none） |
 | `/slots` | GET | 无 | 获取 3 个槽位的绑定状态与当前活动槽 |
 | `/slots/activate` | POST | `{"slot":1}` | 切换当前活动槽位（`0..2`，或 `-1` 解除限制） |
 | `/slots/assign` | POST | `{"slot":0,"bda":"...","name":"Mac A"}` | 手动给指定槽位绑定 Mac |
@@ -451,6 +452,26 @@ make test
 
 ### Q4: 切换 Wi-Fi 网络后无法访问 HTTP API？
 - 重新运行 `idf.py menuconfig` 修改 `WiFi Control` 中的 SSID 与密码，重新编译烧录；或通过串口查看新分配的 IP 地址。
+
+### Q5: 遇到偶尔断连时，如何在 Mac 系统查看蓝牙断连原因与日志？
+- **方法 1（最简单）：通过桥接器 Web 状态接口查看**
+  - 在 Mac 浏览器直接访问 `http://<板子IP>/status`，返回的 JSON 包含了最近一次断开原因：
+    ```json
+    {
+      "ble_connected": true,
+      "last_disconnect_reason": "0x08 (Connection Timeout)"
+    }
+    ```
+- **方法 2：在 Mac 终端查看 macOS 蓝牙底层系统日志**
+  - 打开 Mac 终端（Terminal），执行以下命令回溯最近 1 天内的蓝牙断连与错误码记录：
+    ```bash
+    # 查看过去 1 天内蓝牙断连相关的系统日志及 reason 错误码
+    log show --predicate 'process == "bluetoothd" AND eventMessage contains "reason"' --last 1d --info
+    ```
+- **常见错误代码解读**：
+  - `0x08 (Connection Timeout)`：链路监督超时。通常由 2.4GHz 射频丢包或 Wi-Fi 突发干扰引起（本项目已默认配置 Apple 推荐的 6 秒超时参数与 Wi-Fi Modem Sleep 来抵御此问题）。
+  - `0x13 (Remote User Terminated)`：Mac 端主动断开（如 Mac 锁屏息屏、系统休眠或手动关闭了蓝牙，属于正常节能行为）。
+  - `0x16 (Local Host Terminated)`：ESP32 侧主动断开（如在控制台点击了切换槽位）。
 
 ---
 

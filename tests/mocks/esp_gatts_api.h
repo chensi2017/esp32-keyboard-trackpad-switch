@@ -16,6 +16,18 @@ typedef enum {
     ESP_GATT_OK = 0x0,
 } esp_gatt_status_t;
 
+typedef enum {
+    ESP_GATT_CONN_UNKNOWN = 0,
+    ESP_GATT_CONN_L2C_FAILURE = 1,
+    ESP_GATT_CONN_TIMEOUT = 0x08,
+    ESP_GATT_CONN_TERMINATE_PEER_USER = 0x13,
+    ESP_GATT_CONN_TERMINATE_LOCAL_HOST = 0x16,
+    ESP_GATT_CONN_FAIL_ESTABLISH = 0x3e,
+    ESP_GATT_CONN_LMP_TIMEOUT = 0x22,
+    ESP_GATT_CONN_CONN_CANCEL = 0x0100,
+    ESP_GATT_CONN_NONE = 0x0101
+} esp_gatt_conn_reason_t;
+
 #define ESP_UUID_LEN_16  2
 #define ESP_GATT_UUID_DEVICE_INFO_SVC 0x180A
 
@@ -65,6 +77,7 @@ typedef union {
     struct gatts_disconnect_evt_param {
         uint16_t conn_id;
         esp_bd_addr_t remote_bda;
+        esp_gatt_conn_reason_t reason;
     } disconnect;
 
     struct gatts_add_attr_tab_evt_param {

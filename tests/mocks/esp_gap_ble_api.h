@@ -127,6 +127,14 @@ typedef enum {
 #define ESP_BLE_CSR_KEY_MASK    (1 << 2)
 #define ESP_BLE_LINK_KEY_MASK   (1 << 3)
 
+typedef struct {
+    esp_bd_addr_t bda;
+    uint16_t min_int;
+    uint16_t max_int;
+    uint16_t latency;
+    uint16_t timeout;
+} esp_ble_conn_update_params_t;
+
 typedef union {
     struct ble_adv_data_cmpl_evt_param {
         esp_bt_status_t status;
@@ -162,6 +170,16 @@ typedef union {
         bool success;
         uint8_t fail_reason;
     } auth_cmpl;
+
+    struct ble_update_conn_params_evt_param {
+        esp_bt_status_t status;
+        esp_bd_addr_t bda;
+        uint16_t min_int;
+        uint16_t max_int;
+        uint16_t latency;
+        uint16_t conn_int;
+        uint16_t timeout;
+    } update_conn_params;
 
     union {
         struct ble_sec_req_evt_param ble_req;
@@ -222,6 +240,12 @@ static inline esp_err_t esp_ble_gap_security_rsp(esp_bd_addr_t bd_addr, bool acc
 static inline esp_err_t esp_ble_confirm_reply(esp_bd_addr_t bd_addr, bool accept)
 {
     (void)bd_addr; (void)accept;
+    return ESP_OK;
+}
+
+static inline esp_err_t esp_ble_gap_update_conn_params(esp_ble_conn_update_params_t *params)
+{
+    (void)params;
     return ESP_OK;
 }
 

@@ -26,8 +26,8 @@ int main(void)
     assert(target_store_init() == ESP_OK);
     assert(http_server_start() == ESP_OK);
 
-    /* 验证所有 11 个 REST 接口路由均已注册 */
-    assert(g_mock_http_handler_count == 11);
+    /* 验证所有 12 个 REST 接口路由均已注册 */
+    assert(g_mock_http_handler_count == 12);
 
     /* =========================================================================
      * 1. POST /scan/start & POST /scan/stop
@@ -111,6 +111,8 @@ int main(void)
     g_mock_bt.battery_level = 85;
     g_mock_bt.battery_flags = 0x01;
     g_mock_bt.keyboard_leds = 0x02; /* Caps Lock on */
+    g_mock_bt.last_disconnect_reason = 0x08;
+    snprintf(g_mock_bt.last_disconnect_reason_str, sizeof(g_mock_bt.last_disconnect_reason_str), "0x08 (Connection Timeout)");
     assert(target_store_set_active_slot(1) == ESP_OK);
 
     assert(mock_http_dispatch(HTTP_GET, "/status", NULL, 0) == ESP_OK);
@@ -120,10 +122,17 @@ int main(void)
     assert(strstr(g_mock_http_resp_body, "\"active_slot\":1") != NULL);
     assert(strstr(g_mock_http_resp_body, "\"ble_connected\":true") != NULL);
     assert(strstr(g_mock_http_resp_body, "\"ble_peer\":\"f8:ff:c2:11:22:33\"") != NULL);
+    assert(strstr(g_mock_http_resp_body, "\"last_disconnect_reason\":\"0x08 (Connection Timeout)\"") != NULL);
     assert(strstr(g_mock_http_resp_body, "\"battery_valid\":true") != NULL);
     assert(strstr(g_mock_http_resp_body, "\"battery_level\":85") != NULL);
     assert(strstr(g_mock_http_resp_body, "\"battery_flags\":1") != NULL);
     assert(strstr(g_mock_http_resp_body, "\"keyboard_leds\":2") != NULL);
+
+    /* 4.2 POST /status/reset: 清除断开原因记录 */
+    assert(mock_http_dispatch(HTTP_POST, "/status/reset", NULL, 0) == ESP_OK);
+    assert(strstr(g_mock_http_resp_body, "\"status\":\"ok\"") != NULL);
+    assert(strstr(g_mock_http_resp_body, "\"last_disconnect_reason\":\"none\"") != NULL);
+    assert(g_mock_bt.last_disconnect_reason == 0);
 
     /* =========================================================================
      * 5. GET /slots, POST /slots/assign, POST /slots/activate, POST /slots/forget
