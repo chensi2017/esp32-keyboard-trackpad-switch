@@ -443,15 +443,15 @@ static esp_err_t handle_slots_activate(httpd_req_t *req)
         return ESP_OK;
     }
 
-    /* 切换 BLE 身份到该槽位（断开当前 + 换地址），并应用连接策略 */
+    /* 切换 BLE 身份到该槽位（断开当前 + 换地址），物理隔离由本机 MAC 身份保证 */
     ble_hid_switch_slot((uint8_t)(slot < 0 ? 0 : slot));
+    ble_hid_set_active_peer(NULL);
 
     char slot_bda[TARGET_BDA_MAX] = "";
     bool occupied = false;
     if (slot >= 0) {
         occupied = target_store_get_slot_bda((uint8_t)slot, slot_bda, sizeof(slot_bda));
     }
-    ble_hid_set_active_peer((slot >= 0 && occupied) ? slot_bda : NULL);
 
     char resp[192];
     snprintf(resp, sizeof(resp),

@@ -164,7 +164,7 @@ int main(void)
     assert(strstr(g_mock_http_resp_body, "\"occupied\":true") != NULL);
     assert(strstr(g_mock_http_resp_body, "\"note\":\"target Mac should reconnect\"") != NULL);
     assert(g_mock_bt.ble_slot == 0);
-    assert(strcmp(g_mock_bt.ble_active_peer, "aa:bb:cc:dd:ee:01") == 0);
+    assert(g_mock_bt.ble_active_peer[0] == '\0');
 
     /* 激活空槽位 2（配对模式） */
     const char *act_2 = "{\"slot\":2}";

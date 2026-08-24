@@ -93,14 +93,6 @@ static void bda_to_str(const uint8_t *bda, char *buf, size_t len)
              bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
 }
 
-/* 该地址是否允许连接（活动目标为空=都允许，否则只允许活动目标） */
-static bool peer_allowed(const char *bda)
-{
-    if (s_active_peer[0] == '\0') {
-        return true;
-    }
-    return strcmp(s_active_peer, bda) == 0;
-}
 
 /*
  * 电量异步写入任务：
@@ -498,16 +490,9 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         s_gatts_if = gatts_if;
         s_conn_id = param->connect.conn_id;
         snprintf(s_conn_bda, sizeof(s_conn_bda), "%s", bda);
-        bool allowed = peer_allowed(bda);
         xSemaphoreGive(s_lock);
 
-        if (!allowed) {
-            ESP_LOGW(TAG, "Peer %s not allowed (active=%s), disconnecting",
-                     bda, s_active_peer);
-            esp_ble_gatts_close(gatts_if, param->connect.conn_id);
-        } else {
-            ESP_LOGI(TAG, "BLE peer connected: %s", bda);
-        }
+        ESP_LOGI(TAG, "BLE peer connected: %s", bda);
     } else if (event == ESP_GATTS_DISCONNECT_EVT) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_conn_bda[0] = '\0';
@@ -566,30 +551,21 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
         break;
 
     case ESP_GAP_BLE_SEC_REQ_EVT: {
-        /* Mac 请求加密/配对：只有活动目标允许，其余拒绝 */
+        /* Mac 请求加密/配对：自动接受，协议栈利用保存的 IRK/LTK 解析与加密 */
         char bda[18];
         bda_to_str(param->ble_security.ble_req.bd_addr, bda, sizeof(bda));
-        bool allowed;
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        allowed = peer_allowed(bda);
-        xSemaphoreGive(s_lock);
-        ESP_LOGI(TAG, "Security request from %s: %s", bda, allowed ? "accept" : "reject");
-        esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, allowed);
+        ESP_LOGI(TAG, "Security request from %s: auto-accept", bda);
+        esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
         break;
     }
 
     case ESP_GAP_BLE_NC_REQ_EVT: {
-        /* Numeric Comparison 数字比对：只对活动目标自动确认 */
+        /* Numeric Comparison 数字比对：自动确认 */
         char bda[18];
         bda_to_str(param->ble_security.key_notif.bd_addr, bda, sizeof(bda));
-        bool allowed;
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        allowed = peer_allowed(bda);
-        xSemaphoreGive(s_lock);
-        ESP_LOGI(TAG, "Numeric comparison from %s (%06u): %s", bda,
-                 (unsigned)param->ble_security.key_notif.passkey,
-                 allowed ? "auto-accept" : "reject");
-        esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr, allowed);
+        ESP_LOGI(TAG, "Numeric comparison from %s (%06u): auto-accept", bda,
+                 (unsigned)param->ble_security.key_notif.passkey);
+        esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr, true);
         break;
     }
 
@@ -847,33 +823,18 @@ esp_err_t ble_hid_init(void)
     return ESP_OK;
 }
 
-/* 设置活动目标连接策略；切换时主动断开当前连接的其它 Mac */
+/* 设置活动目标连接策略（保留接口兼容，多槽位物理隔离已由 ble_hid_switch_slot 处理） */
 esp_err_t ble_hid_set_active_peer(const char *bda)
 {
     if (s_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    bool need_disconnect = false;
-    esp_gatt_if_t gatts_if = ESP_GATT_IF_NONE;
-    uint16_t conn_id = 0;
-
     xSemaphoreTake(s_lock, portMAX_DELAY);
     snprintf(s_active_peer, sizeof(s_active_peer), "%s", bda ? bda : "");
-    /* 已连接且当前对端不是新活动目标 → 断开，让新目标能连上来 */
-    if (s_connected && s_active_peer[0] != '\0' &&
-            strcmp(s_active_peer, s_conn_bda) != 0) {
-        need_disconnect = true;
-        gatts_if = s_gatts_if;
-        conn_id = s_conn_id;
-    }
     xSemaphoreGive(s_lock);
 
     ESP_LOGI(TAG, "Active peer set to %s", s_active_peer[0] ? s_active_peer : "(any)");
-    if (need_disconnect) {
-        ESP_LOGI(TAG, "Active peer changed, disconnecting current Mac");
-        esp_ble_gatts_close(gatts_if, conn_id);
-    }
     return ESP_OK;
 }
 

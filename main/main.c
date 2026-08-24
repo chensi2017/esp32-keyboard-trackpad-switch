@@ -103,27 +103,17 @@ static void on_ble_peer_paired(const char *bda, bool authenticated)
 
 /*
  * 应用当前活动槽位的连接策略：
- *   - 槽位为空（配对模式）或 -1（不限制）→ 允许任意 Mac
- *   - 槽位已绑定 → 白名单只放行该 Mac，并断开当前其它 Mac
+ *   - 切换本机身份到活动槽位对应的地址（槽 0 公共地址，槽 1/2 独立静态随机地址）
+ *   - 三槽通过本机 MAC 物理隔离，由底层 SMP/IRK 自动恢复已绑定的 Mac
  */
 static void apply_active_slot_policy(void)
 {
     int8_t active = -1;
     target_store_get_active_slot(&active);
 
-    if (active < 0 || active >= TARGET_SLOT_COUNT) {
-        /* 不限模式：用槽 0（公共地址）身份，允许任意 Mac */
-        ble_hid_switch_slot(0);
-        ble_hid_set_active_peer(NULL);
-        return;
-    }
-
-    /* 切换本机身份到活动槽位对应的地址 */
-    ble_hid_switch_slot((uint8_t)active);
-
-    char bda[TARGET_BDA_MAX] = "";
-    bool occupied = target_store_get_slot_bda((uint8_t)active, bda, sizeof(bda));
-    ble_hid_set_active_peer(occupied ? bda : NULL);
+    uint8_t slot = (active < 0 || active >= TARGET_SLOT_COUNT) ? 0 : (uint8_t)active;
+    ble_hid_switch_slot(slot);
+    ble_hid_set_active_peer(NULL);
 }
 
 /*
