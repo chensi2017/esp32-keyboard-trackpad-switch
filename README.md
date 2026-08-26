@@ -472,6 +472,7 @@ make test
   - `0x08 (Connection Timeout)`：链路监督超时。通常由 2.4GHz 射频丢包或 Wi-Fi 突发干扰引起（本项目已默认配置 Apple 推荐的 6 秒超时参数与 Wi-Fi Modem Sleep 来抵御此问题）。
   - `0x13 (Remote User Terminated)`：Mac 端主动断开（如 Mac 锁屏息屏、系统休眠或手动关闭了蓝牙，属于正常节能行为）。
   - `0x16 (Local Host Terminated)`：ESP32 侧主动断开（如在控制台点击了切换槽位）。
+  - `0x22 (LMP Response Timeout)`：链路层控制过程响应超时。通常是 ESP32 同时跑「经典蓝牙(连键盘) + BLE(连 Mac) + WiFi STA」时，BLE 连接间隔过紧导致射频被挤占、Mac 等不到链路层响应而主动断开。已通过放宽 BLE 连接间隔（15~30ms、延迟 2）降低射频占空比来缓解。
 
 ---
 

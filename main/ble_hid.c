@@ -407,7 +407,20 @@ static void do_identity_switch(uint8_t slot)
 {
     esp_bd_addr_t random_address;
 
-    /* 若正在广播，先停掉（ADV_STOP 完成事件会重新评估，不会在新身份就绪前误开） */
+    /*
+     * 关键顺序：先把广播资格置为"未就绪"，再停止广播。
+     * 名字在 scan response 里（apply_slot_device_name 异步重配），随机身份靠
+     * SET_STATIC_RAND_ADDR_EVT 才就绪。若先停广播，ADV_STOP 完成事件可能在新
+     * scan response 就绪前就触发 maybe_start_advertising，用上一槽位的旧 scan
+     * response 把广播开起来——表现为扫描时看到的还是旧槽位名字。
+     */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_identity_ready = false;
+    s_scan_rsp_ready = false;
+    s_pending_identity = 0xFF;
+    xSemaphoreGive(s_lock);
+
+    /* 若正在广播，先停掉（ADV_STOP 完成事件会重新评估，不会在身份就绪前误开） */
     bool advertising;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     advertising = s_advertising;
@@ -419,10 +432,9 @@ static void do_identity_switch(uint8_t slot)
     /* 设备名带上槽位序号，并重配 scan response */
     apply_slot_device_name(slot);
 
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_pending_identity = 0xFF;
     if (slot == 0) {
         adv_params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         s_identity_ready = true;
         xSemaphoreGive(s_lock);
         ESP_LOGI(TAG, "Local identity: slot 0 (PUBLIC)");
@@ -432,6 +444,7 @@ static void do_identity_switch(uint8_t slot)
 
     const uint8_t *base = esp_bt_dev_get_address();
     if (base == NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         s_identity_ready = true;
         xSemaphoreGive(s_lock);
         ESP_LOGE(TAG, "get base MAC failed, keep current identity");
@@ -442,8 +455,7 @@ static void do_identity_switch(uint8_t slot)
     random_address[0] = (random_address[0] & 0x3fU) | 0xc0U;
     random_address[5] ^= (uint8_t)(0x40U + slot);
     adv_params.own_addr_type = BLE_ADDR_TYPE_RANDOM;
-    s_identity_ready = false;
-    xSemaphoreGive(s_lock);
+    /* s_identity_ready 保持 false，等 SET_STATIC_RAND_ADDR_EVT 成功后再置 true */
 
     ESP_LOGI(TAG, "Local identity: slot %u (RANDOM %02x:%02x:%02x:%02x:%02x:%02x)",
              slot, random_address[0], random_address[1], random_address[2],
@@ -516,11 +528,14 @@ static void rewrite_pnp_id_source(const esp_ble_gatts_cb_param_t *param)
 
 /*
  * BLE 连接参数更新任务：
- * 连上后等待 1.5 秒（避开 SMP 配对加密与 GATT 服务发现冲突），向 Mac 申请 Apple 官方规范参数：
- * - 连接间隔: 11.25ms ~ 15.00ms
- * - 延迟: 0
+ * 连上后等待 1.5 秒（避开 SMP 配对加密与 GATT 服务发现冲突），向 Mac 申请连接参数：
+ * - 连接间隔: 15.00ms ~ 30.00ms
+ * - 延迟: 2
  * - 监督超时: 6000ms (6.0s)
- * 宽容的 6 秒超时能大幅降低因 2.4GHz 偶发丢包引发的意外断连。
+ * 相较 Apple 原生键盘的 11.25ms 紧凑间隔，这里放宽到 15~30ms 并允许跳过 2 个
+ * 连接事件，把 BLE 射频占空比降下来，给「经典蓝牙(连键盘)+BLE(连Mac)+WiFi STA」
+ * 三路共存的射频调度留足余量，避免 Mac 因链路层响应超时(0x22 LMP Response
+ * Timeout)而断连。6 秒监督超时进一步抵御偶发丢包。
  */
 static void conn_param_task(void *arg)
 {
@@ -539,9 +554,9 @@ static void conn_param_task(void *arg)
     xSemaphoreGive(s_lock);
 
     if (connected) {
-        conn_params.min_int = 0x0009; /* 9 * 1.25ms = 11.25ms */
-        conn_params.max_int = 0x000C; /* 12 * 1.25ms = 15.00ms */
-        conn_params.latency = 0;
+        conn_params.min_int = 0x000C; /* 12 * 1.25ms = 15.00ms */
+        conn_params.max_int = 0x0018; /* 24 * 1.25ms = 30.00ms */
+        conn_params.latency = 2;      /* 允许跳过最多 2 个连接事件，降低射频占空比 */
         conn_params.timeout = 600;    /* 600 * 10ms = 6000ms (6.0s) */
 
         esp_err_t err = esp_ble_gap_update_conn_params(&conn_params);
@@ -549,7 +564,7 @@ static void conn_param_task(void *arg)
             ESP_LOGW(TAG, "Request conn params update failed: %s",
                      esp_err_to_name(err));
         } else {
-            ESP_LOGI(TAG, "Requested Apple-spec conn params: interval 11.25-15ms, latency 0, timeout 6000ms");
+            ESP_LOGI(TAG, "Requested conn params: interval 15-30ms, latency 2, timeout 6000ms");
         }
     }
 
