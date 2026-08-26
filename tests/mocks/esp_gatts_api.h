@@ -30,6 +30,7 @@ typedef enum {
 
 #define ESP_UUID_LEN_16  2
 #define ESP_GATT_UUID_DEVICE_INFO_SVC 0x180A
+#define ESP_GATT_UUID_BATTERY_SERVICE_SVC 0x180F
 
 typedef struct {
     uint16_t len;

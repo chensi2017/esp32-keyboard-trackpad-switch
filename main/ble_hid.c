@@ -83,6 +83,8 @@ static QueueHandle_t s_battery_queue = NULL;
 static bool s_battery_valid = false;
 static uint8_t s_battery_level = 100;
 static uint8_t s_battery_flags = 0;
+/* Battery Service 电量特征值句柄（0=尚未捕获），用于直接写回 GATT 属性表 */
+static uint16_t s_battery_level_handle = 0;
 static uint8_t s_keyboard_leds = 0; /* Mac 最近一次下发的 LED 掩码（bit 1 = Caps Lock） */
 static ble_hid_keyboard_led_callback_t s_led_cb = NULL;
 static void *s_led_cb_ctx = NULL;
@@ -149,6 +151,23 @@ static void battery_task(void *arg)
                      esp_err_to_name(err));
         } else {
             ESP_LOGI(TAG, "battery set to %u%%", level);
+        }
+
+        /*
+         * esp_hidd 的 battery_set 只把电量缓存到内存并依赖 Mac 订阅 CCC 才发
+         * Indicate，从不调用 esp_ble_gatts_set_attr_value() 写回 GATT 属性表。
+         * macOS 是通过 GATT Read 读取 Battery Level 特征值的，属性表里始终是
+         * 初始化时的 100%。这里显式写回属性值，Mac 才能读到真实电量。
+         */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        uint16_t attr_handle = s_battery_level_handle;
+        xSemaphoreGive(s_lock);
+        if (attr_handle != 0) {
+            esp_err_t attr_err = esp_ble_gatts_set_attr_value(attr_handle, 1, &level);
+            if (attr_err != ESP_OK) {
+                ESP_LOGW(TAG, "battery attr set %u%% failed: %s", level,
+                         esp_err_to_name(attr_err));
+            }
         }
     }
 }
@@ -537,12 +556,38 @@ static void conn_param_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/*
+ * 捕获 Battery Service 的电量特征值句柄。
+ * esp_hidd 创建 Battery Service（0x180F）时固定生成 5 个属性：
+ *   0: Primary Service, 1: Battery Level 特征声明, 2: Battery Level 特征值,
+ *   3: CCC, 4: Presentation Format。
+ * 电量特征值（index 2，UUID 0x2A19）的句柄后续要用来显式写回真实电量。
+ */
+static void capture_battery_level_handle(const esp_ble_gatts_cb_param_t *param)
+{
+    if (param->add_attr_tab.status != ESP_GATT_OK ||
+            param->add_attr_tab.svc_uuid.len != ESP_UUID_LEN_16 ||
+            param->add_attr_tab.svc_uuid.uuid.uuid16 != ESP_GATT_UUID_BATTERY_SERVICE_SVC) {
+        return;
+    }
+    if (param->add_attr_tab.num_handle < 3 || param->add_attr_tab.handles == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_battery_level_handle = param->add_attr_tab.handles[2];
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "Battery Level attribute handle captured: %u",
+             (unsigned)s_battery_level_handle);
+}
+
 /* GATTS 事件回调：转发给 esp_hidd，顺带改写 PnP 来源、执行活动目标策略 */
 static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                      esp_ble_gatts_cb_param_t *param)
 {
     if (event == ESP_GATTS_CREAT_ATTR_TAB_EVT) {
         rewrite_pnp_id_source(param);
+        capture_battery_level_handle(param);
     }
 
     if (event == ESP_GATTS_CONNECT_EVT) {
