@@ -1,24 +1,12 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 /*
- * main.c - 程序入口
- *
- * 流程：
- *   1. 初始化 NVS（WiFi 需要）
- *   2. 调用 bt_scan_init() 初始化蓝牙发现模块（不自动开始扫描）
- *   3. 调用 http_server_start() 启动 WiFi + HTTP 服务器
- *
- * 之后通过 HTTP 控制扫描与连接：
- *   POST /scan/start   开始扫描（并清空上一次结果）
- *   POST /scan/stop    停止扫描
- *   GET  /devices      返回扫描到的所有设备（JSON）
- *   POST /connect      请求体 {"bda":"aa:bb:cc:dd:ee:ff"}，连这个设备
- *   POST /disconnect   断开当前连接
- *   GET  /status       返回当前连接状态
- *
- * 板子连路由器（STA），路由器 SSID/密码用 menuconfig 配置；
- * 连上后日志打印板子 IP，电脑浏览器访问 http://<板子IP>。
+ * App startup: initialize NVS and the shared Bluetooth stack, restore both
+ * upstream device links and the selected Mac, then start the USB serial/BOOT
+ * controls. No Wi-Fi or HTTP server is started in this variant.
  */
 
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -28,7 +16,7 @@
 #include "bt_conn.h"
 #include "ble_hid.h"
 #include "target_store.h"
-#include "http_server.h"
+#include "local_control.h"
 
 static const char *TAG = "main";
 
@@ -203,6 +191,11 @@ void app_main(void)
         ESP_LOGE(TAG, "target_store_init failed: %s", esp_err_to_name(ret));
         return;
     }
+    int8_t active;
+    target_store_get_active_slot(&active);
+    if (active < 0 || active > 1) {
+        ESP_ERROR_CHECK(target_store_set_active_slot(0));
+    }
     apply_active_slot_policy();
 
     /* 自动绑定的 NVS 写入工作线程（配对事件在蓝牙任务里触发，把 flash 写派发到这里） */
@@ -219,14 +212,13 @@ void app_main(void)
     /* Mac 下发 Caps Lock 等 LED 状态时，回写给妙控键盘实体指示灯 */
     ble_hid_keyboard_led_callback_set(on_mac_keyboard_led, NULL);
 
-    /* 3. 启动 WiFi + HTTP 服务器，注册扫描、设备列表、连接等接口 */
-    ret = http_server_start();
+    /* 3. Start USB serial controls and the BOOT button. */
+    ret = local_control_start();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "http_server_start failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "local_control_start failed: %s", esp_err_to_name(ret));
         return;
     }
 
-    /* 4. 不自动开始扫描，等待 HTTP 命令触发。 */
-    ESP_LOGI(TAG, "Ready. POST /scan/start to begin, GET /devices to list, "
-                  "POST /connect {\"bda\":\"...\"} to connect, GET /status to check.");
+    /* 4. Device scans are explicitly requested through the serial console. */
+    ESP_LOGI(TAG, "Ready: BOOT short press switches Mac A/B. Serial: help. Wi-Fi disabled.");
 }

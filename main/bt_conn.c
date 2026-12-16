@@ -1,3 +1,4 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 /*
  * bt_conn.c - 经典蓝牙设备连接模块的实现
  *
@@ -38,6 +39,12 @@
 #include "bt_conn.h"
 #include "bt_scan.h"
 #include "keyboard_report.h"
+#include "pointer_report.h"
+#ifdef ESP_PLATFORM
+#include "esp_hidh_gattc.h"
+#include "esp_gattc_api.h"
+#include "trackpad_link.h"
+#endif
 #include "ble_hid.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -89,6 +96,20 @@ static int s_retries_left = 0;       /* 当前这次连接还剩几次重试机�
 static bool s_retry_scheduled = false; /* 是否已有一个重试任务在排队 */
 static char s_auto_bda[18] = "";     /* NVS 里保存的上游键盘地址，空=不自动连 */
 static bool s_user_disconnect = false; /* 用户是否主动断开（不再自动重连） */
+static uint8_t s_transport = ESP_HID_TRANSPORT_BT, s_addr_type;
+static uint8_t s_auto_transport = ESP_HID_TRANSPORT_BT, s_auto_addr_type;
+static bool s_stack_ready;
+static uint32_t s_keyboard_rx;
+static bool s_keyboard_down, s_keyboard_wait_release;
+#ifdef ESP_PLATFORM
+static esp_bd_addr_t s_ble_peer;
+static bool s_ble_peer_valid;
+#endif
+static esp_err_t connect_target(const char *bda, uint8_t transport, uint8_t addr_type);
+static bool s_is_trackpad = false;
+static bool s_pointer_wait_release = false;
+static uint8_t s_pointer_buttons = 0;
+static uint32_t s_pointer_rx, s_pointer_tx, s_pointer_moves, s_pointer_clicks;
 
 /* 电量快照 GET_REPORT 是否在途（用于过滤 FEATURE 事件里的响应） */
 static bool s_battery_snapshot_pending = false;
@@ -157,6 +178,8 @@ static void upstream_save(const char *bda)
     nvs_handle_t h;
     if (nvs_open("upstream", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_str(h, "bda", bda);
+        nvs_set_i8(h, "transport", (int8_t)s_transport);
+        nvs_set_i8(h, "addr_type", (int8_t)s_addr_type);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -170,6 +193,11 @@ static void upstream_load(void)
         if (nvs_get_str(h, "bda", s_auto_bda, &len) != ESP_OK) {
             s_auto_bda[0] = '\0';
         }
+        int8_t transport = ESP_HID_TRANSPORT_BT, addr_type = 0;
+        nvs_get_i8(h, "transport", &transport);
+        nvs_get_i8(h, "addr_type", &addr_type);
+        s_auto_transport = transport == ESP_HID_TRANSPORT_BLE ? transport : ESP_HID_TRANSPORT_BT;
+        s_auto_addr_type = addr_type >= 0 && addr_type <= 3 ? addr_type : 0;
         nvs_close(h);
     }
     if (s_auto_bda[0] != '\0') {
@@ -189,7 +217,7 @@ static void upstream_auto_task(void *arg)
         char bda[18] = "";
         bool want = false;
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        want = s_hidh_started && !s_user_disconnect && s_auto_bda[0] != '\0' &&
+        want = s_stack_ready && s_hidh_started && !s_user_disconnect && s_auto_bda[0] != '\0' &&
                (s_state == BT_CONN_STATE_IDLE ||
                 s_state == BT_CONN_STATE_DISCONNECTED);
         if (want) {
@@ -198,7 +226,7 @@ static void upstream_auto_task(void *arg)
         xSemaphoreGive(s_lock);
         if (want) {
             ESP_LOGI(TAG, "Auto-connecting to upstream %s ...", bda);
-            bt_conn_connect(bda);
+            connect_target(bda, s_auto_transport, s_auto_addr_type);
         }
     }
 }
@@ -355,7 +383,7 @@ static void schedule_retry(void)
 
     ESP_LOGW(TAG, "Connect failed, retrying in %d ms (%d left)...",
              BT_CONN_RETRY_DELAY_MS, s_retries_left);
-    if (xTaskCreate(conn_retry_task, "bt_conn_rt", 3072, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(conn_retry_task, "bt_conn_rt", 6144, NULL, 5, NULL) != pdPASS) {
         set_state(BT_CONN_STATE_DISCONNECTED);
     }
 }
@@ -365,18 +393,24 @@ static void do_open_target(void)
 {
     esp_bd_addr_t addr;
     char bda[18] = "";
+    uint8_t transport, addr_type;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_state == BT_CONN_STATE_CONNECTING) {
         snprintf(bda, sizeof(bda), "%s", s_bda);
     }
+    transport = s_transport;
+    addr_type = s_addr_type;
     xSemaphoreGive(s_lock);
 
     if (bda[0] == '\0' || str_to_bda(bda, addr) != 0) {
         return;
     }
 
-    esp_hidh_dev_t *dev = esp_hidh_dev_open(addr, ESP_HID_TRANSPORT_BT, 0);
+#ifdef ESP_PLATFORM
+    if (transport == ESP_HID_TRANSPORT_BLE) esp_ble_gap_stop_scanning();
+#endif
+    esp_hidh_dev_t *dev = esp_hidh_dev_open(addr, transport, addr_type);
     if (dev == NULL) {
         ESP_LOGE(TAG, "esp_hidh_dev_open failed (maybe still tearing down old)");
         schedule_retry();
@@ -408,31 +442,33 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
     (void)base;
     esp_hidh_event_t event = (esp_hidh_event_t)id;
     esp_hidh_event_data_t *param = (esp_hidh_event_data_t *)event_data;
+#ifdef ESP_PLATFORM
+    if (trackpad_link_hid_event(event, param)) return;
+#endif
 
     switch (event) {
     case ESP_HIDH_START_EVENT:
         /* Classic HID Host 启动完成，之后才能发起连接 */
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_hidh_started = (param->start.status == ESP_OK);
-        bool want_boot_connect = s_hidh_started && s_auto_bda[0] != '\0' &&
-                                 s_state == BT_CONN_STATE_IDLE;
-        char boot_bda[18] = "";
-        if (want_boot_connect) {
-            snprintf(boot_bda, sizeof(boot_bda), "%s", s_auto_bda);
-        }
         xSemaphoreGive(s_lock);
         ESP_LOGI(TAG, "HID host started: %s", esp_err_to_name(param->start.status));
-
-        /* 上电自动连接已保存的键盘，无需再调 HTTP */
-        if (want_boot_connect) {
-            ESP_LOGI(TAG, "Boot auto-connect to %s ...", boot_bda);
-            bt_conn_connect(boot_bda);
-        }
+        /* Reconnect from the worker after both Classic and BLE HID are ready. */
         break;
 
     case ESP_HIDH_OPEN_EVENT: {
         /* 与键盘建立 HID 逻辑连接（成功或失败） */
         if (param->open.status != ESP_OK) {
+            const uint8_t *failed_bda = param->open.dev ? esp_hidh_dev_bda_get(param->open.dev) : NULL;
+            char failed[18] = "";
+            if (failed_bda) bda_to_str((const esp_bd_addr_t *)failed_bda, failed, sizeof(failed));
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            bool stale_failure = failed[0] && strcmp(failed, s_bda) != 0;
+            xSemaphoreGive(s_lock);
+            if (stale_failure) {
+                ESP_LOGI(TAG, "Ignored failed open from previous target %s", failed);
+                break;
+            }
             ESP_LOGE(TAG, "HID open failed: %s", esp_err_to_name(param->open.status));
             schedule_retry();
             break;
@@ -461,17 +497,31 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
         const char *name = esp_hidh_dev_name_get(param->open.dev);
         set_connected(param->open.dev, (const esp_bd_addr_t *)bda, name);
         ESP_LOGI(TAG, "Connected to %s (%s)", bda_str, name ? name : "?");
+        uint16_t vid = esp_hidh_dev_vendor_id_get(param->open.dev);
+        uint16_t pid = esp_hidh_dev_product_id_get(param->open.dev);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_is_trackpad = vid == 0x004c && pid == 0x0265;
+        s_keyboard_rx = 0;
+        s_keyboard_down = s_keyboard_wait_release = false;
+        s_pointer_buttons = 0;
+        s_pointer_wait_release = false;
+        s_pointer_rx = s_pointer_tx = s_pointer_moves = s_pointer_clicks = 0;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG, "Upstream VID=%04x PID=%04x mode=%s", vid, pid,
+                 s_is_trackpad ? "trackpad-relative" : "keyboard");
 
         /* 记住这台键盘，下次上电/断线自动重连 */
         xSemaphoreTake(s_lock, portMAX_DELAY);
         snprintf(s_auto_bda, sizeof(s_auto_bda), "%s", bda_str);
+        s_auto_transport = s_transport;
+        s_auto_addr_type = s_addr_type;
         s_user_disconnect = false;
         xSemaphoreGive(s_lock);
         upstream_save(bda_str);
 
         /* 连接建立后：主动拉一次电池快照，并把 Mac 当前的 Caps Lock 状态
          * 同步回写，保证重连后指示灯和电量立即正确。 */
-        request_battery_snapshot(param->open.dev);
+        if (s_transport == ESP_HID_TRANSPORT_BT) request_battery_snapshot(param->open.dev);
         uint8_t leds = 0;
         ble_hid_get_keyboard_leds(&leds);
         bt_conn_keyboard_led_update(leds);
@@ -479,8 +529,36 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
     }
 
     case ESP_HIDH_INPUT_EVENT:
+#ifdef ESP_PLATFORM
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool current_device = param->input.dev == s_dev && s_state == BT_CONN_STATE_CONNECTED;
+        xSemaphoreGive(s_lock);
+        if (!current_device) break;
+#endif
         /* 键盘上报的 HID 输入报告（按键数据、电量等） */
         if (param->input.length > 0 && param->input.data != NULL) {
+            if (s_is_trackpad && param->input.report_id == 2) {
+                pointer_report_t event;
+                if (pointer_report_decode(param->input.report_id, param->input.data,
+                                          param->input.length, &event)) {
+                    xSemaphoreTake(s_lock, portMAX_DELAY);
+                    s_pointer_rx++;
+                    if (event.dx || event.dy) s_pointer_moves++;
+                    if (event.buttons && !s_pointer_buttons) s_pointer_clicks++;
+                    s_pointer_buttons = event.buttons;
+                    if (!event.buttons) s_pointer_wait_release = false;
+                    if (s_pointer_wait_release) event.buttons = 0;
+                    xSemaphoreGive(s_lock);
+                    uint8_t report[5];
+                    pointer_report_encode(&event, report);
+                    if (ble_hid_pointer_report(report)) {
+                        xSemaphoreTake(s_lock, portMAX_DELAY);
+                        s_pointer_tx++;
+                        xSemaphoreGive(s_lock);
+                    }
+                }
+                break;
+            }
             char hex[192];
             size_t len = param->input.length;
             if (len > 64) {
@@ -514,14 +592,34 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
              * 调用 keyboard_report_translate_a3203() 生成下游 11 字节扩展报告，
              * 直接转发给 BLE HID 外设模块（ble_hid）下发给当前连接的 Mac。
              */
-            if (param->input.report_id == BT_CONN_KEYBOARD_REPORT_ID &&
+            bool keyboard_input = param->input.report_id == BT_CONN_KEYBOARD_REPORT_ID;
+#ifdef ESP_PLATFORM
+            if (s_transport == ESP_HID_TRANSPORT_BLE)
+                keyboard_input = param->input.usage == ESP_HID_USAGE_KEYBOARD;
+#endif
+            if (!s_is_trackpad && keyboard_input &&
                     (param->input.length == A3203_BOOT_KEYBOARD_REPORT_LEN ||
                      param->input.length == A3203_REPORT_KEYBOARD_REPORT_LEN)) {
                 uint8_t translated[BRIDGE_DOWNSTREAM_KEYBOARD_REPORT_LEN];
                 char tx[64];
-                if (keyboard_report_translate_a3203(param->input.data,
+                bool translated_ok;
+                if (s_transport == ESP_HID_TRANSPORT_BLE && param->input.length == 8) {
+                    memset(translated, 0, sizeof(translated));
+                    memcpy(translated, param->input.data, 8);
+                    translated_ok = true;
+                } else translated_ok = keyboard_report_translate_a3203(param->input.data,
                                                      param->input.length,
-                                                     translated)) {
+                                                     translated);
+                if (translated_ok) {
+                    bool down = false;
+                    for (unsigned i = 0; i < sizeof(translated); i++)
+                        if (i != 1 && translated[i]) down = true;
+                    xSemaphoreTake(s_lock, portMAX_DELAY);
+                    s_keyboard_rx++;
+                    s_keyboard_down = down;
+                    if (!down) s_keyboard_wait_release = false;
+                    if (s_keyboard_wait_release) memset(translated, 0, sizeof(translated));
+                    xSemaphoreGive(s_lock);
                     format_hex(translated, sizeof(translated), tx, sizeof(tx));
                     ESP_LOGD(TAG, "translated(11B): %s", tx);
                     ble_hid_keyboard_report(translated);
@@ -561,16 +659,32 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
         break;
 
     case ESP_HIDH_CLOSE_EVENT: {
+        const uint8_t *bda = esp_hidh_dev_bda_get(param->close.dev);
+        char bda_str[18] = "";
+        if (bda != NULL) {
+            bda_to_str((const esp_bd_addr_t *)bda, bda_str, sizeof(bda_str));
+        }
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool stale = !s_closing && strcmp(bda_str, s_bda) != 0;
+        xSemaphoreGive(s_lock);
+        if (stale) {
+            ESP_LOGI(TAG, "Ignored close from previous target %s", bda_str);
+            /* The ESP-IDF HID event wrapper releases the closed device. */
+            break;
+        }
         /* 连接关闭：旧设备此刻才真正从 HID Host 注销 */
         bool reopen = false;
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_dev = NULL;
         s_closing = false;
+        s_keyboard_down = s_keyboard_wait_release = false;
         reopen = (s_state == BT_CONN_STATE_CONNECTING); /* 用户还想要连接 */
         if (!reopen) {
             s_state = BT_CONN_STATE_DISCONNECTED;
         }
         xSemaphoreGive(s_lock);
+        uint8_t release_keys[BLE_HID_KEYBOARD_REPORT_LEN] = {0};
+        ble_hid_keyboard_report(release_keys);
 
         /* 设备已断开：清掉电量快照在途标记和待写回的 LED 状态 */
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -580,11 +694,6 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
             xQueueReset(s_led_queue);
         }
 
-        const uint8_t *bda = esp_hidh_dev_bda_get(param->close.dev);
-        char bda_str[18] = "";
-        if (bda != NULL) {
-            bda_to_str((const esp_bd_addr_t *)bda, bda_str, sizeof(bda_str));
-        }
         ESP_LOGI(TAG, "HID closed: %s (status=%s)", bda_str,
                  esp_err_to_name(param->close.status));
 
@@ -610,6 +719,9 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
  */
 void bt_conn_gap_event(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 {
+#ifdef ESP_PLATFORM
+    if (trackpad_link_gap_event(event, param)) return;
+#endif
     switch (event) {
     case ESP_BT_GAP_PIN_REQ_EVT: {
         /* 老式设备要求 PIN。键盘一般用 "0000"，照例回给它 */
@@ -704,7 +816,7 @@ esp_err_t bt_conn_init(void)
 
     /* 加载上次连接过的上游键盘地址，上电自动重连 */
     upstream_load();
-    if (xTaskCreate(upstream_auto_task, "bt_conn_auto", 3072, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(upstream_auto_task, "bt_conn_auto", 6144, NULL, 5, NULL) != pdPASS) {
         ESP_LOGW(TAG, "Create auto-reconnect task failed");
     }
 
@@ -715,11 +827,21 @@ esp_err_t bt_conn_init(void)
         .callback_arg = NULL,
     };
     esp_err_t ret = ESP_OK;
+#ifdef ESP_PLATFORM
+    ret = trackpad_link_init();
+    if (ret != ESP_OK) return ret;
+    ret = esp_ble_gattc_register_callback(esp_hidh_gattc_event_handler);
+    if (ret != ESP_OK) return ret;
+#endif
     ret = esp_hidh_init(&cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_hidh_init failed: %s", esp_err_to_name(ret));
         return ret;
     }
+    s_stack_ready = true;
+#ifdef ESP_PLATFORM
+    trackpad_link_ready();
+#endif
 
     /* 老式设备（Legacy Pairing）用固定 PIN "0000"，配对时无需人工输入 */
     esp_bt_pin_code_t pin_code = { '0', '0', '0', '0' };
@@ -749,7 +871,7 @@ esp_err_t bt_conn_init(void)
     return ESP_OK;
 }
 
-esp_err_t bt_conn_connect(const char *bda)
+static esp_err_t connect_target(const char *bda, uint8_t transport, uint8_t addr_type)
 {
     esp_bd_addr_t addr;
     if (bda == NULL || str_to_bda(bda, addr) != 0) {
@@ -767,8 +889,9 @@ esp_err_t bt_conn_connect(const char *bda)
     }
 
     /* 已经连着同一个设备：直接算成功，不用来回断连 */
-    if (s_state == BT_CONN_STATE_CONNECTED && s_dev != NULL &&
-        strcmp(s_bda, bda) == 0) {
+    if ((s_state == BT_CONN_STATE_CONNECTING ||
+         (s_state == BT_CONN_STATE_CONNECTED && s_dev != NULL)) &&
+        strcmp(s_bda, bda) == 0 && s_transport == transport) {
         xSemaphoreGive(s_lock);
         ESP_LOGI(TAG, "Already connected to %s", bda);
         return ESP_OK;
@@ -776,6 +899,14 @@ esp_err_t bt_conn_connect(const char *bda)
 
     /* 记录新的连接目标 */
     snprintf(s_bda, sizeof(s_bda), "%s", bda);
+    s_transport = transport;
+    s_addr_type = addr_type;
+#ifdef ESP_PLATFORM
+    if (transport == ESP_HID_TRANSPORT_BLE) {
+        memcpy(s_ble_peer, addr, 6);
+        s_ble_peer_valid = true;
+    }
+#endif
     s_name[0] = '\0';
     s_retries_left = BT_CONN_MAX_RETRIES;
     s_retry_scheduled = false;
@@ -797,7 +928,13 @@ esp_err_t bt_conn_connect(const char *bda)
     /* 作为连接发起方，把自己设为可连接；同时把扫描停掉，
      * 避免扫描（inquiry）和连接（page）打架 */
     bt_scan_stop();
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    bool classic_connectable = transport == ESP_HID_TRANSPORT_BT;
+#ifdef ESP_PLATFORM
+    classic_connectable = classic_connectable || trackpad_link_enabled();
+#endif
+    esp_bt_gap_set_scan_mode(classic_connectable ?
+                            ESP_BT_CONNECTABLE : ESP_BT_NON_CONNECTABLE,
+                            ESP_BT_NON_DISCOVERABLE);
 
     if (old_dev != NULL) {
         ESP_LOGI(TAG, "Closing old connection, will reconnect to %s", bda);
@@ -846,6 +983,13 @@ esp_err_t bt_conn_get_status(bt_conn_status_t *status)
     status->state = s_state;
     snprintf(status->bda, sizeof(status->bda), "%s", s_bda);
     snprintf(status->name, sizeof(status->name), "%s", s_name);
+    status->is_trackpad = s_is_trackpad;
+    status->pointer_rx = s_pointer_rx;
+    status->pointer_tx = s_pointer_tx;
+    status->pointer_moves = s_pointer_moves;
+    status->pointer_clicks = s_pointer_clicks;
+    status->transport = s_transport;
+    status->keyboard_rx = s_keyboard_rx;
     xSemaphoreGive(s_lock);
     return ESP_OK;
 }
@@ -853,6 +997,12 @@ esp_err_t bt_conn_get_status(bt_conn_status_t *status)
 /* 把 Mac 下发的键盘 LED 状态写回上游 Magic Keyboard（异步，电平触发） */
 esp_err_t bt_conn_keyboard_led_update(uint8_t keyboard_leds)
 {
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool trackpad = s_is_trackpad || s_transport == ESP_HID_TRANSPORT_BLE;
+        xSemaphoreGive(s_lock);
+        if (trackpad) return ESP_OK;
+    }
     if (s_led_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -861,3 +1011,65 @@ esp_err_t bt_conn_keyboard_led_update(uint8_t keyboard_leds)
     }
     return ESP_OK;
 }
+
+void bt_conn_pointer_switch_prepare(void)
+{
+#ifdef ESP_PLATFORM
+    trackpad_link_switch_prepare();
+#endif
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_pointer_wait_release = s_pointer_buttons != 0;
+    s_keyboard_wait_release = s_keyboard_down;
+    xSemaphoreGive(s_lock);
+}
+
+esp_err_t bt_conn_connect(const char *bda)
+{
+    return connect_target(bda, ESP_HID_TRANSPORT_BT, 0);
+}
+
+esp_err_t bt_conn_connect_ble(const char *bda, uint8_t addr_type)
+{
+    if (addr_type > 3) return ESP_ERR_INVALID_ARG;
+    return connect_target(bda, ESP_HID_TRANSPORT_BLE, addr_type);
+}
+
+#ifdef ESP_PLATFORM
+esp_err_t bt_conn_describe(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_dev == NULL) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_hidh_dev_dump(s_dev, stdout);
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+bool bt_conn_handle_ble_gap_event(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+{
+    uint8_t *peer = NULL;
+    switch (event) {
+    case ESP_GAP_BLE_SEC_REQ_EVT: peer = param->ble_security.ble_req.bd_addr; break;
+    case ESP_GAP_BLE_NC_REQ_EVT:
+    case ESP_GAP_BLE_PASSKEY_NOTIF_EVT: peer = param->ble_security.key_notif.bd_addr; break;
+    case ESP_GAP_BLE_AUTH_CMPL_EVT: peer = param->ble_security.auth_cmpl.bd_addr; break;
+    default: return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool upstream = s_ble_peer_valid && memcmp(s_ble_peer, peer, 6) == 0;
+    xSemaphoreGive(s_lock);
+    if (!upstream) return false;
+    if (event == ESP_GAP_BLE_SEC_REQ_EVT) esp_ble_gap_security_rsp(peer, true);
+    else if (event == ESP_GAP_BLE_NC_REQ_EVT) esp_ble_confirm_reply(peer, true);
+    else if (event == ESP_GAP_BLE_PASSKEY_NOTIF_EVT)
+        ESP_LOGI(TAG, "LOFREE PAIRING: type %06" PRIu32 " then Enter on the keyboard",
+                 param->ble_security.key_notif.passkey);
+    else if (event == ESP_GAP_BLE_AUTH_CMPL_EVT)
+        ESP_LOGI(TAG, "Upstream BLE authentication success=%d reason=0x%02x",
+                 param->ble_security.auth_cmpl.success, param->ble_security.auth_cmpl.fail_reason);
+    return true;
+}
+#endif

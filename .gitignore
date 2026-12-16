@@ -1,3 +1,4 @@
+# Modified 2026-12-17 for the dual keyboard/trackpad bridge.
 # macOS
 .DS_Store
 .AppleDouble
@@ -33,7 +34,6 @@ tests/keyboard_report_test
 flasher_args.json # Generated in build directory
 sdkconfig.old
 sdkconfig
-sdkconfig.defaults
 
 # ESP-IDF dependencies
 # For older versions or manual component management
@@ -82,3 +82,6 @@ Desktop.ini
 
 # Machine-specific VSCode settings
 .vscode/settings.json
+
+# Explicitly reviewed firmware image; never include device flash backups.
+!firmware/keyboard-trackpad-bridge.bin

@@ -1,3 +1,4 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 #pragma once
 
 /*
@@ -23,7 +24,7 @@
 extern "C" {
 #endif
 
-#define TARGET_SLOT_COUNT 3         /* 三台 Mac */
+#define TARGET_SLOT_COUNT 3         /* Third slot reserved; local controls use 0/1. */
 #define TARGET_BDA_MAX 18           /* "aa:bb:cc:dd:ee:ff" + \0 */
 #define TARGET_NAME_MAX 32          /* 名字长度（不含 \0） */
 

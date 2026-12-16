@@ -1,0 +1,11 @@
+ESP32 Keyboard + Trackpad Switch
+
+This project is a modified version of Magic Keyboard Bridge ESP32:
+https://github.com/shawnuan/magic-keyboard-bridge-esp32
+Upstream revision: 50def3247d6863979f0559a404166005f79c83c2
+Upstream work by shawnuan, licensed under Apache-2.0.
+
+Modifications made on 2026-12-17 include independent BLE keyboard and Classic
+trackpad connections, synchronized BOOT switching, standard mouse reports,
+serialized HID output, reconnect handling, a serial console, and regression tests.
+The original Apache-2.0 license is included in LICENSE.

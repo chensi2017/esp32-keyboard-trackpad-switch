@@ -1,3 +1,4 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 #pragma once
 
 /*
@@ -45,6 +46,10 @@ esp_err_t ble_hid_init(void);
  * data 必须指向 BLE_HID_KEYBOARD_REPORT_LEN 字节。
  */
 void ble_hid_keyboard_report(const uint8_t report[BLE_HID_KEYBOARD_REPORT_LEN]);
+
+/* Five-byte relative mouse report: buttons, little-endian signed 16-bit X/Y.
+ * Returns false while disconnected, unauthenticated or switching slots. */
+bool ble_hid_pointer_report(const uint8_t report[5]);
 
 /*
  * 设置"活动目标"连接策略。

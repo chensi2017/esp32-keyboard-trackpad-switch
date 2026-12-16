@@ -1,3 +1,4 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 #pragma once
 
 #include "esp_err.h"
@@ -54,6 +55,10 @@ static inline esp_err_t esp_hidd_dev_battery_set(esp_hidd_dev_t *dev, uint8_t le
 
 static inline esp_err_t esp_hidd_dev_input_set(esp_hidd_dev_t *dev, size_t map_index, size_t report_id, uint8_t *data, size_t length)
 {
+#ifdef TEST_CAPTURE_HID
+    extern void test_capture_hid(size_t id, const uint8_t *data, size_t length);
+    test_capture_hid(report_id, data, length);
+#endif
     (void)dev; (void)map_index; (void)report_id; (void)data; (void)length;
     return ESP_OK;
 }

@@ -1,3 +1,4 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 #pragma once
 
 /*
@@ -17,6 +18,7 @@
  */
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "esp_gap_bt_api.h"
 
@@ -37,6 +39,13 @@ typedef struct {
     bt_conn_state_t state;      /* 当前状态 */
     char bda[18];               /* 正在连接 / 已连接的设备蓝牙地址 */
     char name[249];             /* 已连接设备的可读名字（查不到则为空串） */
+    bool is_trackpad;
+    uint32_t pointer_rx;
+    uint32_t pointer_tx;
+    uint32_t pointer_moves;
+    uint32_t pointer_clicks;
+    uint32_t keyboard_rx;
+    uint8_t transport;
 } bt_conn_status_t;
 
 /*
@@ -52,6 +61,12 @@ esp_err_t bt_conn_init(void);
  * 返回 ESP_OK 表示"连接动作已发出"，连接是否成功要看后续状态（GET /status）。
  */
 esp_err_t bt_conn_connect(const char *bda);
+esp_err_t bt_conn_connect_ble(const char *bda, uint8_t addr_type);
+#ifdef ESP_PLATFORM
+#include "esp_gap_ble_api.h"
+bool bt_conn_handle_ble_gap_event(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
+esp_err_t bt_conn_describe(void);
+#endif
 
 /*
  * 断开当前连接（如果没有连接则无操作）。
@@ -75,6 +90,9 @@ void bt_conn_gap_event(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param
  * 双写防丢，可在蓝牙事件回调里安全调用）。
  */
 esp_err_t bt_conn_keyboard_led_update(uint8_t keyboard_leds);
+
+/* Suppress an already-held button on the new Mac until it is released. */
+void bt_conn_pointer_switch_prepare(void);
 
 #ifdef __cplusplus
 }

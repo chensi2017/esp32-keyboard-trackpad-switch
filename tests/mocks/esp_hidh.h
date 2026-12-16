@@ -1,3 +1,4 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 #pragma once
 
 #include "esp_err.h"
@@ -11,6 +12,16 @@ extern "C" {
 #endif
 
 typedef void *esp_hidh_dev_t;
+
+static inline uint16_t esp_hidh_dev_vendor_id_get(esp_hidh_dev_t *dev)
+{ (void)dev; return 0x004c; }
+static inline uint16_t esp_hidh_dev_product_id_get(esp_hidh_dev_t *dev)
+{
+#ifdef TEST_MULTI_DEVICE
+    if ((uintptr_t)dev == 1) return 0x0265;
+#endif
+    (void)dev; return 0x0320;
+}
 
 typedef enum {
     ESP_HIDH_START_EVENT = 0,
@@ -42,6 +53,7 @@ typedef struct {
 } esp_hidh_start_evt_t;
 
 typedef struct {
+    esp_hidh_dev_t *dev;
     uint8_t map_index;
     uint8_t report_id;
     uint8_t trans_type;
@@ -51,6 +63,7 @@ typedef struct {
 } esp_hidh_feature_evt_t;
 
 typedef struct {
+    esp_hidh_dev_t *dev;
     uint8_t map_index;
     uint8_t report_id;
     size_t length;
@@ -89,6 +102,10 @@ static inline esp_err_t esp_hidh_dev_close(esp_hidh_dev_t *dev)
 
 static inline const uint8_t *esp_hidh_dev_bda_get(esp_hidh_dev_t *dev)
 {
+#ifdef TEST_MULTI_DEVICE
+    static uint8_t keyboard_bda[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    if ((uintptr_t)dev == 2) return keyboard_bda;
+#endif
     (void)dev;
     static uint8_t mock_bda[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
     return mock_bda;

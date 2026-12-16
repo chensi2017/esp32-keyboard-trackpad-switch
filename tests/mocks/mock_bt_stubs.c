@@ -1,7 +1,14 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 #include "mock_bt_stubs.h"
 #include <string.h>
 
 mock_bt_state_t g_mock_bt;
+
+bool ble_hid_pointer_report(const uint8_t report[5])
+{
+    (void)report;
+    return false;
+}
 
 void mock_bt_reset(void)
 {

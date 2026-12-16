@@ -1,3 +1,4 @@
+/* Modified 2026-12-17 for dual-input connections and synchronized BOOT switching. */
 /*
  * ble_hid.c - BLE HID 键盘外设模块的实现（基于 ESP-IDF esp_hidd 组件）
  *
@@ -39,6 +40,10 @@
 #include "esp_hidd_gatts.h"
 #include "ble_hid.h"
 #include "keyboard_report.h"
+#ifdef ESP_PLATFORM
+#include "ble_scan.h"
+#include "bt_conn.h"
+#endif
 
 static const char *TAG = "ble_hid";
 
@@ -46,7 +51,7 @@ static const char *TAG = "ble_hid";
 #define BLE_HID_REPORT_MAP_INDEX 0
 #define BLE_HID_PNP_ID_LEN 7
 
-#define BLE_HID_DEVICE_NAME "Magic-Keyboard-Bridge"
+#define BLE_HID_DEVICE_NAME "ESP32-Input-Bridge"
 
 /* 电量异步写入队列的深度（只保留最新一份，电平触发） */
 #define BLE_HID_BATTERY_QUEUE_LEN 1
@@ -57,6 +62,8 @@ static const char *TAG = "ble_hid";
 
 /* ---- 运行状态（互斥锁保护） ---- */
 static SemaphoreHandle_t s_lock = NULL;
+static SemaphoreHandle_t s_tx_lock = NULL;
+static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length, bool releasing);
 static esp_hidd_dev_t *s_hid_dev = NULL;
 static bool s_profile_started = false;
 static bool s_adv_data_ready = false;
@@ -65,6 +72,7 @@ static bool s_adv_starting = false;
 static bool s_advertising = false;
 static bool s_connected = false;
 static bool s_authenticated = false;
+static bool s_input_suspended = false;
 
 /* 当前连接信息与"活动目标"策略 */
 static esp_gatt_if_t s_gatts_if = ESP_GATT_IF_NONE;
@@ -269,7 +277,30 @@ static const uint8_t keyboard_report_map[] = {
     0x95, 0x01,       /*   Report Count (1) */
     0x75, 0x04,       /*   Report Size (4) */
     0x81, 0x03,       /*   Input (Constant): byte 10 bits 4-7 */
-    0xC0,             /* End Collection */
+    0xC0,             /* End keyboard collection */
+
+    /* Standard relative mouse, Report ID 2: buttons + signed 16-bit X/Y.
+     * Keep it in the same HID service, with an independent Report Reference. */
+    0x05, 0x01,       /* Generic Desktop */
+    0x09, 0x02,       /* Mouse */
+    0xA1, 0x01,       /* Application */
+    0x85, 0x02,       /* Report ID 2 */
+    0x09, 0x01,       /* Pointer */
+    0xA1, 0x00,       /* Physical */
+    0x05, 0x09,       /* Buttons */
+    0x19, 0x01, 0x29, 0x02,
+    0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x02,
+    0x81, 0x02,       /* Two button bits */
+    0x75, 0x06, 0x95, 0x01,
+    0x81, 0x03,       /* Six padding bits */
+    0x05, 0x01,
+    0x09, 0x30, 0x09, 0x31,
+    0x16, 0x01, 0x80, /* Logical minimum -32767 */
+    0x26, 0xFF, 0x7F, /* Logical maximum 32767 */
+    0x75, 0x10, 0x95, 0x02,
+    0x81, 0x06,       /* Relative X/Y */
+    0xC0, 0xC0,
 };
 
 static esp_hid_raw_report_map_t report_maps[] = {
@@ -481,10 +512,22 @@ esp_err_t ble_hid_switch_slot(uint8_t slot)
     }
 
     bool connected;
+    bool release;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     connected = s_connected;
+    release = s_connected && s_authenticated && s_hid_dev != NULL;
+    s_input_suspended = true;
     s_pending_identity = slot;
     xSemaphoreGive(s_lock);
+
+    /* Stop accepting new input, then release keys/buttons on the old Mac.
+     * New input resumes only after the selected Mac authenticates. */
+    if (release) {
+        uint8_t keys[BLE_HID_KEYBOARD_REPORT_LEN] = {0};
+        uint8_t pointer[5] = {0};
+        transmit_input(1, keys, sizeof(keys), true);
+        transmit_input(2, pointer, sizeof(pointer), true);
+    }
 
     ESP_LOGI(TAG, "Switching to slot %u", slot);
     if (connected) {
@@ -600,6 +643,13 @@ static void capture_battery_level_handle(const esp_ble_gatts_cb_param_t *param)
 static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                      esp_ble_gatts_cb_param_t *param)
 {
+#ifdef ESP_PLATFORM
+    /* GATTS also sees physical links initiated by our GATT client. Those
+     * keyboards are upstream, not Macs connected to the HID server. */
+    if (event == ESP_GATTS_CONNECT_EVT && param->connect.link_role == 0) return;
+    if (event == ESP_GATTS_DISCONNECT_EVT &&
+            memcmp(param->disconnect.remote_bda, s_conn_raw_bda, ESP_BD_ADDR_LEN) != 0) return;
+#endif
     if (event == ESP_GATTS_CREAT_ATTR_TAB_EVT) {
         rewrite_pnp_id_source(param);
         capture_battery_level_handle(param);
@@ -643,6 +693,10 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
 /* BLE GAP 事件回调：广播就绪与安全配对 */
 static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
+#ifdef ESP_PLATFORM
+    bridge_ble_scan_event(event, param);
+    if (bt_conn_handle_ble_gap_event(event, param)) return;
+#endif
     switch (event) {
     case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -726,6 +780,7 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
             bda_to_str(param->ble_security.auth_cmpl.bd_addr, bda, sizeof(bda));
             xSemaphoreTake(s_lock, portMAX_DELAY);
             s_authenticated = true;
+            s_input_suspended = false;
             ble_hid_peer_callback_t cb = s_peer_cb;
             xSemaphoreGive(s_lock);
             ESP_LOGI(TAG, "Pairing complete with %s, bond stored", bda);
@@ -765,7 +820,9 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_connected = true;
         s_advertising = false;
-        s_authenticated = false;
+        /* Bonded Macs can finish GAP authentication before the HID event
+         * task receives CONNECT. DISCONNECT already clears authentication;
+         * do not overwrite a successful fast-reconnect authentication here. */
         xSemaphoreGive(s_lock);
         ESP_LOGI(TAG, "Mac connected");
         if (xTaskCreate(conn_param_task, "ble_conn_prm", 2048, NULL, 5, NULL) != pdPASS) {
@@ -847,33 +904,42 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
  * 调用方：esp_hidh 事件任务（bt_conn 的 HID INPUT 回调转发过来）。
  * 只在已连接且已认证时发送，否则静默丢弃。
  */
+static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length, bool releasing)
+{
+    if (!report || !s_hid_dev || !s_lock || !s_tx_lock) return ESP_ERR_INVALID_STATE;
+    /* esp_hidd uses one completion semaphore for all input reports. Serialize
+     * keyboard, pointer and switch-release writes, and recheck the switch gate
+     * after taking the transmit lock so queued old input cannot follow release. */
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool can_send = s_connected && s_authenticated && (!s_input_suspended || releasing);
+    xSemaphoreGive(s_lock);
+    esp_err_t ret = can_send ? esp_hidd_dev_input_set(s_hid_dev, 0, id, (uint8_t *)report, length)
+                            : ESP_ERR_INVALID_STATE;
+    xSemaphoreGive(s_tx_lock);
+    return ret;
+}
+
 void ble_hid_keyboard_report(const uint8_t report[BLE_HID_KEYBOARD_REPORT_LEN])
 {
-    if (report == NULL || s_hid_dev == NULL || s_lock == NULL) {
-        return;
-    }
-
-    bool can_send;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    can_send = s_connected && s_authenticated;
-    xSemaphoreGive(s_lock);
-
-    if (!can_send) {
-        return;
-    }
-
-    esp_err_t ret = esp_hidd_dev_input_set(s_hid_dev, BLE_HID_REPORT_MAP_INDEX,
-                                           /*report_id=*/1,
-                                           (uint8_t *)report,
-                                           BLE_HID_KEYBOARD_REPORT_LEN);
-    if (ret != ESP_OK) {
+    esp_err_t ret = transmit_input(1, report, BLE_HID_KEYBOARD_REPORT_LEN, false);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGE(TAG, "input set failed: %s", esp_err_to_name(ret));
     }
+}
+
+bool ble_hid_pointer_report(const uint8_t report[5])
+{
+    return transmit_input(2, report, 5, false) == ESP_OK;
 }
 
 /* 初始化 BLE HID 键盘外设（必须在 Bluedroid 启用之后调用） */
 esp_err_t ble_hid_init(void)
 {
+    if (s_tx_lock == NULL) {
+        s_tx_lock = xSemaphoreCreateMutex();
+        if (s_tx_lock == NULL) return ESP_ERR_NO_MEM;
+    }
     if (s_lock == NULL) {
         s_lock = xSemaphoreCreateMutex();
         if (s_lock == NULL) {
