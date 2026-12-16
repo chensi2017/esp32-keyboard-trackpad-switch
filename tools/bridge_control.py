@@ -26,7 +26,7 @@ def read_for(port, seconds, until_done=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", help="Serial port, e.g. /dev/cu.usbmodemXXXX or /dev/ttyUSB0")
-    parser.add_argument("command", nargs="*", help="status, ble-scan, connect-ble MAC TYPE, trackpad-connect MAC, slot 0/1, or interactive console")
+    parser.add_argument("command", nargs="*", help="status, ble-scan, connect-ble MAC TYPE, pointer-connect-ble MAC TYPE, trackpad-connect MAC, trackpad-off, slot 0/1, or interactive console")
     args = parser.parse_args()
     if not args.port:
         candidates = [p.device for p in list_ports.comports()

@@ -11,9 +11,9 @@ int main(void)
     pointer_report_t event;
     assert(pointer_report_decode(2, raw, sizeof(raw), &event));
     assert(event.buttons == 1 && event.dx == 127 && event.dy == -127);
-    uint8_t out[5];
+    uint8_t out[7];
     pointer_report_encode(&event, out);
-    const uint8_t expected[] = {1, 127, 0, 0x81, 0xff};
+    const uint8_t expected[] = {1, 127, 0, 0x81, 0xff, 0, 0};
     assert(memcmp(out, expected, sizeof(out)) == 0);
     const uint8_t release[] = {0, 0, 0};
     assert(pointer_report_decode(2, release, 3, &event));

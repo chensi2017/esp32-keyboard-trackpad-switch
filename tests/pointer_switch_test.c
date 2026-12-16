@@ -28,15 +28,19 @@ static void connect_and_authenticate(void)
 int main(void)
 {
     assert(ble_hid_init() == ESP_OK);
-    uint8_t pointer[5] = {1, 4, 0, 0xff, 0xff};
+    uint8_t pointer[7] = {1, 4, 0, 0xff, 0xff};
     assert(!ble_hid_pointer_report(pointer));
     assert(!ble_hid_pointer_report(NULL));
     assert(sent == 0);
     connect_and_authenticate();
     assert(ble_hid_pointer_report(pointer));
-    assert(sent == 1 && ids[0] == 2 && sizes[0] == 5);
-    assert(memcmp(reports[0], pointer, 5) == 0);
+    assert(input_pump(0));
+    assert(sent == 1 && ids[0] == 2 && sizes[0] == 7);
+    assert(memcmp(reports[0], pointer, 7) == 0);
+    /* A queued old-host frame must not reach the newly authenticated host. */
+    assert(ble_hid_pointer_report(pointer));
     assert(ble_hid_switch_slot(1) == ESP_OK);
+    assert(!input_pump(0));
     assert(sent == 3 && ids[1] == 1 && ids[2] == 2);
     for (size_t i = 0; i < sizes[1]; i++) assert(reports[1][i] == 0);
     for (size_t i = 0; i < sizes[2]; i++) assert(reports[2][i] == 0);
@@ -49,6 +53,7 @@ int main(void)
     assert(!ble_hid_pointer_report(pointer));
     connect_and_authenticate();
     assert(ble_hid_pointer_report(pointer));
+    assert(input_pump(0));
     assert(sent == 4 && ids[3] == 2);
     hidd_cb(NULL, NULL, ESP_HIDD_DISCONNECT_EVENT, &data);
     /* Actual bonded-Mac trace: GAP auth completes before HID CONNECT. */
@@ -58,6 +63,20 @@ int main(void)
     assert(!ble_hid_pointer_report(pointer));
     hidd_cb(NULL, NULL, ESP_HIDD_CONNECT_EVENT, &data);
     assert(ble_hid_pointer_report(pointer));
+    assert(input_pump(0));
     assert(sent == 5 && ids[4] == 2);
+    /* High-rate input only queues; it never calls the synchronous transport
+     * on this callback stack. Overflow releases both devices before recovery. */
+    sent = 0;
+    for (unsigned i=0; i<INPUT_QUEUE_LENGTH+1; i++) assert(ble_hid_pointer_report(pointer));
+    assert(sent == 0);
+    assert(input_pump(0) && input_pump(0) && input_pump(0));
+    assert(sent == 3 && ids[0] == 1 && ids[1] == 2 && ids[2] == 2);
+    for (unsigned i=0;i<sizes[0];i++) assert(reports[0][i]==0);
+    for (unsigned i=0;i<sizes[1];i++) assert(reports[1][i]==0);
+    assert(!input_pump(0));
+    /* A worker that already dequeued a frame also checks generation at send. */
+    assert(transmit_input_generation(2,pointer,7,false,s_input_generation-1) == ESP_ERR_INVALID_STATE);
+    assert(sent==3);
     puts("pointer_switch_test: release old host, block while switching, resume authenticated host passed");
 }

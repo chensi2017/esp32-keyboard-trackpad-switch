@@ -4,7 +4,7 @@
 
 mock_bt_state_t g_mock_bt;
 
-bool ble_hid_pointer_report(const uint8_t report[5])
+bool ble_hid_pointer_report(const uint8_t report[7])
 {
     (void)report;
     return false;

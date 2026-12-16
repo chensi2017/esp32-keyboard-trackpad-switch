@@ -47,9 +47,10 @@ esp_err_t ble_hid_init(void);
  */
 void ble_hid_keyboard_report(const uint8_t report[BLE_HID_KEYBOARD_REPORT_LEN]);
 
-/* Five-byte relative mouse report: buttons, little-endian signed 16-bit X/Y.
+/* Seven-byte relative mouse report: five buttons, signed 16-bit X/Y, wheel/pan.
+ * Returns true when queued for transfer; completion is asynchronous.
  * Returns false while disconnected, unauthenticated or switching slots. */
-bool ble_hid_pointer_report(const uint8_t report[5]);
+bool ble_hid_pointer_report(const uint8_t report[7]);
 
 /*
  * 设置"活动目标"连接策略。

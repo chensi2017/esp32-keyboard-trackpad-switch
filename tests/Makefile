@@ -4,6 +4,8 @@ CC      ?= gcc
 CFLAGS  ?= -Wall -Wextra -Werror -Wno-missing-braces -I mocks -I ../main
 
 TEST_BINS = \
+    side_switch_test \
+    mouse_report_test \
     keyboard_switch_test \
     dual_device_test \
     pointer_switch_test \
@@ -17,8 +19,14 @@ TEST_BINS = \
 
 all: $(TEST_BINS)
 
-dual_device_test: dual_device_test.c ../main/trackpad_link.c ../main/pointer_report.c mocks/mock_nvs.c
-	$(CC) $(CFLAGS) dual_device_test.c ../main/pointer_report.c mocks/mock_nvs.c -o $@
+side_switch_test: side_switch_test.c ../main/side_switch.c
+	$(CC) $(CFLAGS) side_switch_test.c ../main/side_switch.c -o $@
+
+mouse_report_test: mouse_report_test.c ../main/mouse_report.c ../main/pointer_report.c
+	$(CC) $(CFLAGS) mouse_report_test.c ../main/mouse_report.c ../main/pointer_report.c -o $@
+
+dual_device_test: dual_device_test.c ../main/trackpad_link.c ../main/pointer_report.c ../main/mouse_report.c ../main/side_switch.c mocks/mock_nvs.c
+	$(CC) $(CFLAGS) dual_device_test.c ../main/pointer_report.c ../main/mouse_report.c ../main/side_switch.c mocks/mock_nvs.c -o $@
 
 keyboard_switch_test: keyboard_switch_test.c ../main/bt_conn.c ../main/keyboard_report.c ../main/pointer_report.c mocks/mock_nvs.c mocks/mock_bt_stubs.c
 	$(CC) $(CFLAGS) -DDISABLE_BT_CONN_MOCKS keyboard_switch_test.c ../main/keyboard_report.c ../main/pointer_report.c mocks/mock_nvs.c mocks/mock_bt_stubs.c -o $@
@@ -51,6 +59,8 @@ test: $(TEST_BINS)
 	@echo "========================================================="
 	@echo " Running All Unit Test Suites"
 	@echo "========================================================="
+	@./side_switch_test
+	@./mouse_report_test
 	@./keyboard_report_test
 	@./dual_device_test
 	@./keyboard_switch_test

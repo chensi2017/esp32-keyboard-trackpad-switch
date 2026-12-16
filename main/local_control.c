@@ -6,6 +6,7 @@
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 #include "bt_scan.h"
 #include "bt_conn.h"
@@ -16,6 +17,13 @@
 #include "trackpad_link.h"
 
 static const char *TAG = "control";
+static QueueHandle_t switch_requests;
+
+bool local_control_request_switch(void)
+{
+    const uint8_t request = 1;
+    return switch_requests && xQueueSend(switch_requests, &request, 0) == pdTRUE;
+}
 
 static esp_err_t activate(int slot)
 {
@@ -45,7 +53,7 @@ static void status(void)
     ESP_LOGI(TAG, "KEYBOARD transport=%u reports=%" PRIu32, upstream.transport, upstream.keyboard_rx);
     trackpad_link_status_t trackpad;
     trackpad_link_snapshot(&trackpad);
-    ESP_LOGI(TAG, "TRACKPAD enabled=%d state=%d bda=%s rx=%" PRIu32 " tx=%" PRIu32
+    ESP_LOGI(TAG, "POINTER-LINK enabled=%d state=%d bda=%s rx=%" PRIu32 " tx=%" PRIu32
              " moves=%" PRIu32 " clicks=%" PRIu32 " connections=%" PRIu32,
              trackpad.enabled, trackpad.state, trackpad.bda, trackpad.rx, trackpad.tx,
              trackpad.moves, trackpad.clicks, trackpad.connections);
@@ -68,10 +76,17 @@ static void command(const char *line)
     else if (strcmp(line, "stop") == 0) err = bt_scan_stop();
     else if (strcmp(line, "status") == 0) status();
     else if (strcmp(line, "describe") == 0) err = bt_conn_describe();
+    else if (strcmp(line, "trackpad-off") == 0) err = trackpad_link_disable();
     else if (strcmp(line, "slot 0") == 0) err = activate(0);
     else if (strcmp(line, "slot 1") == 0) err = activate(1);
     else if (strncmp(line, "trackpad-connect ", 17) == 0)
         err = trackpad_link_connect(line + 17);
+    else if (strncmp(line, "pointer-connect-ble ", 20) == 0) {
+        char bda[18], extra; unsigned type;
+        if (sscanf(line + 20, "%17s %u %c", bda, &type, &extra) != 2 || type > 3)
+            err = ESP_ERR_INVALID_ARG;
+        else err = trackpad_link_connect_ble(bda, (uint8_t)type);
+    }
     else if (strncmp(line, "connect-ble ", 12) == 0) {
         char bda[18], extra;
         unsigned type;
@@ -108,6 +123,13 @@ static void control_task(void *arg)
     bool armed = false;
     TickType_t changed = xTaskGetTickCount(), pressed = changed;
     for (;;) {
+        uint8_t requested;
+        if (xQueueReceive(switch_requests, &requested, 0) == pdTRUE) {
+            int8_t active;
+            target_store_get_active_slot(&active);
+            ESP_LOGI(TAG, "Mouse side button requested Mac switch");
+            activate(active == 0 ? 1 : 0);
+        }
         uint8_t ch;
         if (uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(10)) == 1) {
             if (ch == '\n' || ch == '\r') {
@@ -144,6 +166,8 @@ static void control_task(void *arg)
 
 esp_err_t local_control_start(void)
 {
+    switch_requests = xQueueCreate(1, sizeof(uint8_t));
+    if (!switch_requests) return ESP_ERR_NO_MEM;
     gpio_config_t config = {
         .pin_bit_mask = 1ULL << GPIO_NUM_0,
         .mode = GPIO_MODE_INPUT,

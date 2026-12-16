@@ -44,6 +44,7 @@
 #include "esp_hidh_gattc.h"
 #include "esp_gattc_api.h"
 #include "trackpad_link.h"
+#include "hid_open.h"
 #endif
 #include "ble_hid.h"
 #include "nvs_flash.h"
@@ -410,7 +411,11 @@ static void do_open_target(void)
 #ifdef ESP_PLATFORM
     if (transport == ESP_HID_TRANSPORT_BLE) esp_ble_gap_stop_scanning();
 #endif
+#ifdef ESP_PLATFORM
+    esp_hidh_dev_t *dev = bridge_hid_open(addr, transport, addr_type);
+#else
     esp_hidh_dev_t *dev = esp_hidh_dev_open(addr, transport, addr_type);
+#endif
     if (dev == NULL) {
         ESP_LOGE(TAG, "esp_hidh_dev_open failed (maybe still tearing down old)");
         schedule_retry();
@@ -549,7 +554,7 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
                     if (!event.buttons) s_pointer_wait_release = false;
                     if (s_pointer_wait_release) event.buttons = 0;
                     xSemaphoreGive(s_lock);
-                    uint8_t report[5];
+                    uint8_t report[7];
                     pointer_report_encode(&event, report);
                     if (ble_hid_pointer_report(report)) {
                         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -703,7 +708,9 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
 
         /* 用户还在等连接：旧设备已注销，现在可以安全地重开目标设备 */
         if (reopen) {
-            do_open_target();
+            /* Return first so ESP-IDF can remove/free the old device before
+             * another BLE link reuses its controller connection ID. */
+            schedule_retry();
         }
         break;
     }
@@ -828,6 +835,8 @@ esp_err_t bt_conn_init(void)
     };
     esp_err_t ret = ESP_OK;
 #ifdef ESP_PLATFORM
+    ret = bridge_hid_open_init();
+    if (ret != ESP_OK) return ret;
     ret = trackpad_link_init();
     if (ret != ESP_OK) return ret;
     ret = esp_ble_gattc_register_callback(esp_hidh_gattc_event_handler);
@@ -1044,12 +1053,25 @@ esp_err_t bt_conn_describe(void)
         return ESP_ERR_INVALID_STATE;
     }
     esp_hidh_dev_dump(s_dev, stdout);
+    size_t count = 0;
+    esp_hid_raw_report_map_t *maps = NULL;
+    if (esp_hidh_dev_report_maps_get(s_dev, &count, &maps) == ESP_OK) {
+        for (size_t m = 0; m < count; m++) {
+            for (size_t pos = 0; pos < maps[m].len; pos += 32) {
+                char raw[100] = {0}; size_t length = maps[m].len - pos;
+                if (length > 32) length = 32;
+                format_hex(maps[m].data + pos, length, raw, sizeof(raw));
+                ESP_LOGI(TAG, "MAP %u %u %s", (unsigned)m, (unsigned)pos, raw);
+            }
+        }
+    }
     xSemaphoreGive(s_lock);
     return ESP_OK;
 }
 
 bool bt_conn_handle_ble_gap_event(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
+    if (trackpad_link_ble_gap_event(event, param)) return true;
     uint8_t *peer = NULL;
     switch (event) {
     case ESP_GAP_BLE_SEC_REQ_EVT: peer = param->ble_security.ble_req.bd_addr; break;

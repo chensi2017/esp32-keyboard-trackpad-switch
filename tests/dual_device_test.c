@@ -8,11 +8,12 @@ bool g_mock_ssp_last_accept;
 esp_bd_addr_t g_mock_ssp_last_bda;
 bool g_mock_pin_last_accept, g_mock_passkey_last_accept;
 esp_bt_gap_cb_t g_mock_bt_gap_cb;
+bool local_control_request_switch(void) { return true; }
 static unsigned sent;
-static uint8_t last_pointer[5];
-bool ble_hid_pointer_report(const uint8_t report[5])
+static uint8_t last_pointer[7];
+bool ble_hid_pointer_report(const uint8_t report[7])
 {
-    memcpy(last_pointer, report, 5);
+    memcpy(last_pointer, report, 7);
     sent++;
     return true;
 }

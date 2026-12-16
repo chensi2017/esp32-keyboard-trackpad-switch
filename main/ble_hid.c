@@ -63,6 +63,14 @@ static const char *TAG = "ble_hid";
 /* ---- 运行状态（互斥锁保护） ---- */
 static SemaphoreHandle_t s_lock = NULL;
 static SemaphoreHandle_t s_tx_lock = NULL;
+#define INPUT_QUEUE_LENGTH 64
+typedef struct {
+    uint32_t generation;
+    uint8_t id, length, data[11];
+} input_frame_t;
+static QueueHandle_t s_input_queue;
+static uint32_t s_input_generation;
+static void input_task(void *arg);
 static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length, bool releasing);
 static esp_hidd_dev_t *s_hid_dev = NULL;
 static bool s_profile_started = false;
@@ -279,7 +287,8 @@ static const uint8_t keyboard_report_map[] = {
     0x81, 0x03,       /*   Input (Constant): byte 10 bits 4-7 */
     0xC0,             /* End keyboard collection */
 
-    /* Standard relative mouse, Report ID 2: buttons + signed 16-bit X/Y.
+    /* Standard relative mouse, Report ID 2: five buttons, signed 16-bit X/Y,
+     * vertical wheel and horizontal pan.
      * Keep it in the same HID service, with an independent Report Reference. */
     0x05, 0x01,       /* Generic Desktop */
     0x09, 0x02,       /* Mouse */
@@ -288,18 +297,23 @@ static const uint8_t keyboard_report_map[] = {
     0x09, 0x01,       /* Pointer */
     0xA1, 0x00,       /* Physical */
     0x05, 0x09,       /* Buttons */
-    0x19, 0x01, 0x29, 0x02,
+    0x19, 0x01, 0x29, 0x05,
     0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x02,
-    0x81, 0x02,       /* Two button bits */
-    0x75, 0x06, 0x95, 0x01,
-    0x81, 0x03,       /* Six padding bits */
+    0x75, 0x01, 0x95, 0x05,
+    0x81, 0x02,       /* Five button bits */
+    0x75, 0x03, 0x95, 0x01,
+    0x81, 0x03,       /* Three padding bits */
     0x05, 0x01,
     0x09, 0x30, 0x09, 0x31,
     0x16, 0x01, 0x80, /* Logical minimum -32767 */
     0x26, 0xFF, 0x7F, /* Logical maximum 32767 */
     0x75, 0x10, 0x95, 0x02,
     0x81, 0x06,       /* Relative X/Y */
+    0x09, 0x38,       /* Wheel */
+    0x15, 0x81, 0x25, 0x7f,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+    0x05, 0x0c, 0x0a, 0x38, 0x02, /* Consumer AC Pan */
+    0x81, 0x06,
     0xC0, 0xC0,
 };
 
@@ -517,6 +531,8 @@ esp_err_t ble_hid_switch_slot(uint8_t slot)
     connected = s_connected;
     release = s_connected && s_authenticated && s_hid_dev != NULL;
     s_input_suspended = true;
+    s_input_generation++;
+    if (s_input_queue) xQueueReset(s_input_queue);
     s_pending_identity = slot;
     xSemaphoreGive(s_lock);
 
@@ -524,7 +540,7 @@ esp_err_t ble_hid_switch_slot(uint8_t slot)
      * New input resumes only after the selected Mac authenticates. */
     if (release) {
         uint8_t keys[BLE_HID_KEYBOARD_REPORT_LEN] = {0};
-        uint8_t pointer[5] = {0};
+        uint8_t pointer[7] = {0};
         transmit_input(1, keys, sizeof(keys), true);
         transmit_input(2, pointer, sizeof(pointer), true);
     }
@@ -876,6 +892,8 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_connected = false;
         s_authenticated = false;
+        s_input_generation++;
+        if (s_input_queue) xQueueReset(s_input_queue);
         s_keyboard_leds = 0;
         uint8_t pending = s_pending_identity;
         ble_hid_keyboard_led_callback_t cb = s_led_cb;
@@ -904,7 +922,7 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
  * 调用方：esp_hidh 事件任务（bt_conn 的 HID INPUT 回调转发过来）。
  * 只在已连接且已认证时发送，否则静默丢弃。
  */
-static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length, bool releasing)
+static esp_err_t transmit_input_generation(uint8_t id, const uint8_t *report, size_t length, bool releasing, uint32_t generation)
 {
     if (!report || !s_hid_dev || !s_lock || !s_tx_lock) return ESP_ERR_INVALID_STATE;
     /* esp_hidd uses one completion semaphore for all input reports. Serialize
@@ -912,7 +930,8 @@ static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length
      * after taking the transmit lock so queued old input cannot follow release. */
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool can_send = s_connected && s_authenticated && (!s_input_suspended || releasing);
+    bool can_send = s_connected && s_authenticated && (!s_input_suspended || releasing) &&
+                    (releasing || generation == s_input_generation);
     xSemaphoreGive(s_lock);
     esp_err_t ret = can_send ? esp_hidd_dev_input_set(s_hid_dev, 0, id, (uint8_t *)report, length)
                             : ESP_ERR_INVALID_STATE;
@@ -920,17 +939,58 @@ static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length
     return ret;
 }
 
-void ble_hid_keyboard_report(const uint8_t report[BLE_HID_KEYBOARD_REPORT_LEN])
+static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length, bool releasing)
 {
-    esp_err_t ret = transmit_input(1, report, BLE_HID_KEYBOARD_REPORT_LEN, false);
-    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "input set failed: %s", esp_err_to_name(ret));
-    }
+    return transmit_input_generation(id, report, length, releasing, s_input_generation);
 }
 
-bool ble_hid_pointer_report(const uint8_t report[5])
+/* Never wait for GATTS completion on the HID host event loop. A busy mouse
+ * can fill that loop's queue while BTC is posting notifications, otherwise
+ * preventing BTC from processing the completion we are waiting for. */
+static bool enqueue_input(uint8_t id, const uint8_t *data, size_t length)
 {
-    return transmit_input(2, report, 5, false) == ESP_OK;
+    if (!data || !s_input_queue || length > 11) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool accepted = s_connected && s_authenticated && !s_input_suspended;
+    if (accepted) {
+        input_frame_t frame = {.generation=s_input_generation, .id=id, .length=length};
+        memcpy(frame.data, data, length);
+        if (xQueueSend(s_input_queue, &frame, 0) != pdTRUE) {
+            /* Overload must not strand a key/button release behind motion.
+             * Invalidate the backlog and recover with both devices released. */
+            s_input_generation++;
+            xQueueReset(s_input_queue);
+            input_frame_t release = {.generation=s_input_generation, .id=1, .length=11};
+            xQueueSend(s_input_queue, &release, 0);
+            release.id=2; release.length=7;
+            xQueueSend(s_input_queue, &release, 0);
+            frame.generation=s_input_generation;
+            xQueueSend(s_input_queue, &frame, 0);
+        }
+    }
+    xSemaphoreGive(s_lock);
+    return accepted;
+}
+
+static bool input_pump(TickType_t timeout)
+{
+    input_frame_t frame;
+    if (xQueueReceive(s_input_queue, &frame, timeout) != pdTRUE) return false;
+    transmit_input_generation(frame.id, frame.data, frame.length, false, frame.generation);
+    return true;
+}
+static void input_task(void *arg)
+{
+    (void)arg;
+    for (;;) input_pump(portMAX_DELAY);
+}
+void ble_hid_keyboard_report(const uint8_t report[BLE_HID_KEYBOARD_REPORT_LEN])
+{
+    enqueue_input(1, report, BLE_HID_KEYBOARD_REPORT_LEN);
+}
+bool ble_hid_pointer_report(const uint8_t report[7])
+{
+    return enqueue_input(2, report, 7);
 }
 
 /* 初始化 BLE HID 键盘外设（必须在 Bluedroid 启用之后调用） */
@@ -946,6 +1006,12 @@ esp_err_t ble_hid_init(void)
             ESP_LOGE(TAG, "Create lock failed");
             return ESP_ERR_NO_MEM;
         }
+    }
+
+    if (!s_input_queue) {
+        s_input_queue = xQueueCreate(INPUT_QUEUE_LENGTH, sizeof(input_frame_t));
+        if (!s_input_queue || xTaskCreate(input_task, "hid_input_tx", 3072, NULL, 5, NULL) != pdPASS)
+            return ESP_ERR_NO_MEM;
     }
 
     /* 电量异步写入队列必须早于蓝牙回调创建，保证连接后事件到达时可用 */

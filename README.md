@@ -1,5 +1,7 @@
 # ESP32 Keyboard + Trackpad Switch
 
+BLE mouse replacement: [Lofree keyboard + MAUS mouse setup](docs/keyboard-mouse.zh-CN.md).
+
 [简体中文](README.zh-CN.md)
 
 Use one Lofree BLE keyboard and one Apple Magic Trackpad 2 with two Macs. Both

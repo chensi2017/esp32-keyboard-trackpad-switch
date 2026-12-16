@@ -1,5 +1,7 @@
 # ESP32 键盘 + 触控板双 Mac 切换器
 
+使用 MAUS 鼠标替换触控板：[键盘 + 鼠标配置](docs/keyboard-mouse.zh-CN.md)。
+
 [English](README.md)
 
 让 Lofree 蓝牙键盘和苹果妙控板同时连接一块 ESP32。短按一次开发板上的
