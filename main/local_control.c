@@ -38,6 +38,7 @@ static esp_err_t activate(int slot)
 
 static void status(void)
 {
+    ble_hid_log_status();
     bt_conn_status_t upstream;
     bt_conn_get_status(&upstream);
     int8_t slot;

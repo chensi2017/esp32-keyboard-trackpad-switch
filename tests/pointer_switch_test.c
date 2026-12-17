@@ -78,5 +78,57 @@ int main(void)
     /* A worker that already dequeued a frame also checks generation at send. */
     assert(transmit_input_generation(2,pointer,7,false,s_input_generation-1) == ESP_ERR_INVALID_STATE);
     assert(sent==3);
+    /* Backlogged motion is merged, but keys and button releases keep order. */
+    sent=0;
+    pointer[5]=2;
+    assert(ble_hid_pointer_report(pointer));
+    assert(ble_hid_pointer_report(pointer));
+    ble_hid_keyboard_report(keys);
+    uint8_t mouse_release[7]={0};
+    assert(ble_hid_pointer_report(mouse_release));
+    assert(input_pump(0));
+    assert(sent==1 && reports[0][1]==8 && reports[0][3]==0xfe && reports[0][5]==4);
+    assert(input_pump(0) && ids[1]==1);
+    assert(input_pump(0) && ids[2]==2 && reports[2][0]==0);
+    assert(!input_pump(0));
+    /* Never advertise the default public identity before the saved startup
+     * slot is selected: a fast Mac A must not capture a boot intended for B. */
+    s_slot_selected=false; s_connected=false; s_advertising=false; s_adv_starting=false;
+    s_profile_started=s_adv_data_ready=s_scan_rsp_ready=s_identity_ready=true;
+    maybe_start_advertising(); radio_maintenance_step();
+    assert(!s_adv_starting && !s_radio_owned);
+    /* Reproduce the radio conflict: upstream open owns the controller while
+     * Mac B needs a random advertising identity. Switching must wait. */
+    s_connected = s_authenticated = false;
+    s_advertising = s_adv_starting = false;
+    s_profile_started = s_adv_data_ready = true;
+    assert(bridge_hid_radio_try_lock());
+    assert(ble_hid_switch_slot(1) == ESP_OK);
+    radio_maintenance_step();
+    assert(s_identity_requested && !s_radio_owned && !s_adv_starting);
+    bridge_hid_radio_unlock();
+    radio_maintenance_step();
+    assert(!s_identity_requested && s_radio_owned && !s_identity_ready);
+    gap.set_rand_addr_cmpl.status = ESP_BT_STATUS_SUCCESS;
+    ble_gap_cb(ESP_GAP_BLE_SET_STATIC_RAND_ADDR_EVT, &gap);
+    gap.scan_rsp_data_cmpl.status = ESP_BT_STATUS_SUCCESS;
+    ble_gap_cb(ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT, &gap);
+    assert(s_adv_starting);
+    gap.adv_start_cmpl.status = 1;
+    ble_gap_cb(ESP_GAP_BLE_ADV_START_COMPLETE_EVT, &gap);
+    assert(!s_advertising && !s_adv_starting);
+    radio_maintenance_step();
+    assert(s_adv_starting); /* failure recovers without another button press */
+    gap.adv_start_cmpl.status = ESP_BT_STATUS_SUCCESS;
+    ble_gap_cb(ESP_GAP_BLE_ADV_START_COMPLETE_EVT, &gap);
+    radio_maintenance_step();
+    assert(s_advertising && !s_radio_owned);
+    /* Changing identity while advertising first waits for STOP completion. */
+    assert(ble_hid_switch_slot(0) == ESP_OK);
+    radio_maintenance_step();
+    assert(s_adv_stopping && s_identity_requested);
+    ble_gap_cb(ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT, &gap);
+    radio_maintenance_step();
+    assert(!s_adv_stopping && !s_identity_requested);
     puts("pointer_switch_test: release old host, block while switching, resume authenticated host passed");
 }

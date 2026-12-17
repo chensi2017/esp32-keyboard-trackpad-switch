@@ -124,3 +124,5 @@ void ble_hid_get_keyboard_leds(uint8_t *leds_out);
 #ifdef __cplusplus
 }
 #endif
+
+void ble_hid_log_status(void);

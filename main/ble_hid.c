@@ -40,6 +40,7 @@
 #include "esp_hidd_gatts.h"
 #include "ble_hid.h"
 #include "keyboard_report.h"
+#include "hid_open.h"
 #ifdef ESP_PLATFORM
 #include "ble_scan.h"
 #include "bt_conn.h"
@@ -70,6 +71,8 @@ typedef struct {
 } input_frame_t;
 static QueueHandle_t s_input_queue;
 static uint32_t s_input_generation;
+static uint32_t s_tx_sent, s_tx_errors, s_queue_overflows;
+static bool s_tx_busy;
 static void input_task(void *arg);
 static esp_err_t transmit_input(uint8_t id, const uint8_t *report, size_t length, bool releasing);
 static esp_hidd_dev_t *s_hid_dev = NULL;
@@ -108,6 +111,11 @@ static void *s_led_cb_ctx = NULL;
 /* 多槽位 BLE 身份隔离：
  * 槽 0 用公共地址；槽 1/2 用派生的静态随机地址，防止旧 Mac 抢连其它槽位 */
 static bool s_identity_ready = true;
+static bool s_radio_owned, s_identity_requested, s_adv_stopping;
+static bool s_slot_selected, s_switch_disconnect_issued;
+static uint8_t s_requested_slot;
+static void radio_maintenance_step(void);
+static void radio_task(void *arg);
 static uint8_t s_pending_identity = 0xFF; /* 0xFF=无待切身份 */
 
 /* 把 6 字节 BLE 地址转成 "aa:bb:cc:dd:ee:ff" 字符串 */
@@ -391,9 +399,9 @@ static void maybe_start_advertising(void)
 {
     bool can_start;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    can_start = s_profile_started && s_adv_data_ready && s_scan_rsp_ready &&
+    can_start = s_slot_selected && s_profile_started && s_adv_data_ready && s_scan_rsp_ready &&
                 s_identity_ready && !s_connected && !s_adv_starting &&
-                !s_advertising;
+                !s_advertising && s_radio_owned && !s_identity_requested && !s_adv_stopping;
     if (can_start) {
         s_adv_starting = true;
     }
@@ -465,15 +473,6 @@ static void do_identity_switch(uint8_t slot)
     s_pending_identity = 0xFF;
     xSemaphoreGive(s_lock);
 
-    /* 若正在广播，先停掉（ADV_STOP 完成事件会重新评估，不会在身份就绪前误开） */
-    bool advertising;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    advertising = s_advertising;
-    xSemaphoreGive(s_lock);
-    if (advertising) {
-        esp_ble_gap_stop_advertising();
-    }
-
     /* 设备名带上槽位序号，并重配 scan response */
     apply_slot_device_name(slot);
 
@@ -515,6 +514,75 @@ static void do_identity_switch(uint8_t slot)
     }
 }
 
+/* GAP callbacks never wait on an upstream discovery operation. A worker
+ * pauses new central opens and waits for the active one to finish before
+ * changing the advertising identity. Failed advertising is retried here. */
+static void radio_maintenance_step(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool connected = s_connected;
+    bool request = s_identity_requested;
+    bool owned = s_radio_owned;
+    bool need = s_slot_selected && !connected && (request || !s_advertising);
+    bool disconnect = connected && request && !s_switch_disconnect_issued;
+    if (disconnect) s_switch_disconnect_issued = true;
+    xSemaphoreGive(s_lock);
+    if (disconnect) { ble_hid_disconnect(); return; }
+    if (!owned && need) {
+        bridge_hid_radio_pause(true);
+        if (!bridge_hid_radio_try_lock()) return;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_radio_owned = true;
+        xSemaphoreGive(s_lock);
+        owned = true;
+    }
+    if (!owned) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    connected = s_connected;
+    request = s_identity_requested;
+    bool advertising = s_advertising;
+    bool starting = s_adv_starting;
+    bool stopping = s_adv_stopping;
+    uint8_t slot = s_requested_slot;
+    xSemaphoreGive(s_lock);
+    if (!connected && request) {
+        if (starting || stopping) return;
+        if (advertising) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_adv_stopping = true;
+            xSemaphoreGive(s_lock);
+            if (esp_ble_gap_stop_advertising() != ESP_OK) {
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                s_adv_stopping = false;
+                xSemaphoreGive(s_lock);
+            }
+            return;
+        }
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_identity_requested = false;
+        xSemaphoreGive(s_lock);
+        do_identity_switch(slot);
+    }
+    if (!connected) maybe_start_advertising();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool release = s_connected || (s_advertising && !s_identity_requested && !s_adv_stopping);
+    bool resume = !s_identity_requested;
+    if (release) s_radio_owned = false;
+    xSemaphoreGive(s_lock);
+    if (release) {
+        bridge_hid_radio_unlock();
+        if (resume) bridge_hid_radio_pause(false);
+    }
+}
+static void radio_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        radio_maintenance_step();
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+}
+
 /*
  * 切换到指定槽位：断开当前连接 → 换成本槽位的 BLE 身份。
  * 连接断开后（或本就没连接）才真正换身份，避免旧身份下改地址出错。
@@ -533,7 +601,14 @@ esp_err_t ble_hid_switch_slot(uint8_t slot)
     s_input_suspended = true;
     s_input_generation++;
     if (s_input_queue) xQueueReset(s_input_queue);
+    s_slot_selected = true;
+    s_switch_disconnect_issued = connected;
     s_pending_identity = slot;
+    s_requested_slot = slot;
+    s_identity_requested = true;
+    s_identity_ready = false;
+    s_scan_rsp_ready = false;
+    bridge_hid_radio_pause(true);
     xSemaphoreGive(s_lock);
 
     /* Stop accepting new input, then release keys/buttons on the old Mac.
@@ -548,8 +623,6 @@ esp_err_t ble_hid_switch_slot(uint8_t slot)
     ESP_LOGI(TAG, "Switching to slot %u", slot);
     if (connected) {
         ble_hid_disconnect(); /* DISCONNECT 事件里会执行身份切换 */
-    } else {
-        do_identity_switch(slot);
     }
     return ESP_OK;
 }
@@ -744,6 +817,7 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_adv_starting = false;
         s_advertising = false;
+        s_adv_stopping = false;
         xSemaphoreGive(s_lock);
         /* 停止可能是为了切换身份，重新评估是否开广播 */
         maybe_start_advertising();
@@ -752,6 +826,7 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
     case ESP_GAP_BLE_SET_STATIC_RAND_ADDR_EVT:
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_identity_ready = param->set_rand_addr_cmpl.status == ESP_BT_STATUS_SUCCESS;
+        if (!s_identity_ready) s_identity_requested = true;
         xSemaphoreGive(s_lock);
         ESP_LOGI(TAG, "Static rand addr set, status=0x%02x",
                  param->set_rand_addr_cmpl.status);
@@ -891,6 +966,7 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
     case ESP_HIDD_DISCONNECT_EVENT:
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_connected = false;
+        s_switch_disconnect_issued = false;
         s_authenticated = false;
         s_input_generation++;
         if (s_input_queue) xQueueReset(s_input_queue);
@@ -906,7 +982,7 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
         ESP_LOGI(TAG, "Mac disconnected");
         if (pending != 0xFF) {
             /* 切换槽位时挂了待切身份：现在连接已断，安全地换身份 */
-            do_identity_switch(pending);
+            /* The maintenance worker applies the queued identity. */
         } else {
             maybe_start_advertising();
         }
@@ -932,9 +1008,15 @@ static esp_err_t transmit_input_generation(uint8_t id, const uint8_t *report, si
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool can_send = s_connected && s_authenticated && (!s_input_suspended || releasing) &&
                     (releasing || generation == s_input_generation);
+    s_tx_busy = can_send;
     xSemaphoreGive(s_lock);
     esp_err_t ret = can_send ? esp_hidd_dev_input_set(s_hid_dev, 0, id, (uint8_t *)report, length)
                             : ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_tx_busy = false;
+    if (ret == ESP_OK) s_tx_sent++;
+    else if (can_send) s_tx_errors++;
+    xSemaphoreGive(s_lock);
     xSemaphoreGive(s_tx_lock);
     return ret;
 }
@@ -958,6 +1040,7 @@ static bool enqueue_input(uint8_t id, const uint8_t *data, size_t length)
         if (xQueueSend(s_input_queue, &frame, 0) != pdTRUE) {
             /* Overload must not strand a key/button release behind motion.
              * Invalidate the backlog and recover with both devices released. */
+            s_queue_overflows++;
             s_input_generation++;
             xQueueReset(s_input_queue);
             input_frame_t release = {.generation=s_input_generation, .id=1, .length=11};
@@ -972,11 +1055,52 @@ static bool enqueue_input(uint8_t id, const uint8_t *data, size_t length)
     return accepted;
 }
 
+/* Coalesce queued motion only when buttons and connection generation match.
+ * Keyboard frames and button transitions remain ordered barriers. */
+static input_frame_t s_pending_input;
+static bool s_have_pending_input;
+static int32_t signed_axis(const uint8_t *data)
+{
+    uint16_t raw = data[0] | ((uint16_t)data[1] << 8);
+    return raw < 32768 ? raw : (int32_t)raw-65536;
+}
+static void merge_axis(uint8_t *out, const uint8_t *next)
+{
+    int32_t value = signed_axis(out) + signed_axis(next);
+    if (value < -32767) value = -32767;
+    if (value > 32767) value = 32767;
+    uint16_t raw = (uint16_t)value;
+    out[0] = raw; out[1] = raw >> 8;
+}
 static bool input_pump(TickType_t timeout)
 {
     input_frame_t frame;
-    if (xQueueReceive(s_input_queue, &frame, timeout) != pdTRUE) return false;
-    transmit_input_generation(frame.id, frame.data, frame.length, false, frame.generation);
+    if (s_have_pending_input) {
+        frame = s_pending_input; s_have_pending_input = false;
+    } else if (xQueueReceive(s_input_queue, &frame, timeout) != pdTRUE) return false;
+    if (frame.id == 2 && frame.length == 7) {
+        input_frame_t next;
+        for (unsigned n=0; n<INPUT_QUEUE_LENGTH &&
+             xQueueReceive(s_input_queue, &next, 0) == pdTRUE; n++) {
+            if (next.id != 2 || next.length != 7 || next.generation != frame.generation ||
+                next.data[0] != frame.data[0]) {
+                s_pending_input = next; s_have_pending_input = true; break;
+            }
+            merge_axis(frame.data+1, next.data+1);
+            merge_axis(frame.data+3, next.data+3);
+            for (unsigned i=5;i<7;i++) {
+                int value = (int8_t)frame.data[i] + (int8_t)next.data[i];
+                frame.data[i] = value < -127 ? (uint8_t)-127 : value > 127 ? 127 : (uint8_t)value;
+            }
+        }
+    }
+    /* ESP_FAIL includes transient L2CAP congestion. Retry with a short yield
+     * instead of dropping a release; every attempt rechecks the active Mac. */
+    for (unsigned retry=0; retry<4; retry++) {
+        esp_err_t ret = transmit_input_generation(frame.id, frame.data, frame.length, false, frame.generation);
+        if (ret != ESP_FAIL) break;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     return true;
 }
 static void input_task(void *arg)
@@ -996,6 +1120,7 @@ bool ble_hid_pointer_report(const uint8_t report[7])
 /* 初始化 BLE HID 键盘外设（必须在 Bluedroid 启用之后调用） */
 esp_err_t ble_hid_init(void)
 {
+    if (bridge_hid_open_init() != ESP_OK) return ESP_ERR_NO_MEM;
     if (s_tx_lock == NULL) {
         s_tx_lock = xSemaphoreCreateMutex();
         if (s_tx_lock == NULL) return ESP_ERR_NO_MEM;
@@ -1013,6 +1138,9 @@ esp_err_t ble_hid_init(void)
         if (!s_input_queue || xTaskCreate(input_task, "hid_input_tx", 3072, NULL, 5, NULL) != pdPASS)
             return ESP_ERR_NO_MEM;
     }
+
+    if (xTaskCreate(radio_task, "ble_radio", 4096, NULL, 5, NULL) != pdPASS)
+        return ESP_ERR_NO_MEM;
 
     /* 电量异步写入队列必须早于蓝牙回调创建，保证连接后事件到达时可用 */
     if (s_battery_queue == NULL) {
@@ -1267,5 +1395,14 @@ void ble_hid_get_keyboard_leds(uint8_t *leds_out)
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     *leds_out = s_keyboard_leds;
+    xSemaphoreGive(s_lock);
+}
+
+void ble_hid_log_status(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ESP_LOGI(TAG, "LINK connected=%d authenticated=%d suspended=%d advertising=%d starting=%d identity_pending=%d radio_owned=%d tx_busy=%d sent=%" PRIu32 " errors=%" PRIu32 " overflows=%" PRIu32,
+             s_connected, s_authenticated, s_input_suspended, s_advertising, s_adv_starting,
+             s_identity_requested, s_radio_owned, s_tx_busy, s_tx_sent, s_tx_errors, s_queue_overflows);
     xSemaphoreGive(s_lock);
 }

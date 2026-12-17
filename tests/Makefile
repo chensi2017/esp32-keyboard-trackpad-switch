@@ -34,8 +34,8 @@ keyboard_switch_test: keyboard_switch_test.c ../main/bt_conn.c ../main/keyboard_
 pointer_report_test: pointer_report_test.c ../main/pointer_report.c ../main/pointer_report.h
 	$(CC) $(CFLAGS) pointer_report_test.c ../main/pointer_report.c -o $@
 
-pointer_switch_test: pointer_switch_test.c ../main/ble_hid.c ../main/keyboard_report.c
-	$(CC) $(CFLAGS) pointer_switch_test.c ../main/keyboard_report.c -o $@
+pointer_switch_test: pointer_switch_test.c ../main/ble_hid.c ../main/keyboard_report.c ../main/hid_open.c ../main/hid_open.h
+	$(CC) $(CFLAGS) pointer_switch_test.c ../main/keyboard_report.c ../main/hid_open.c -o $@
 
 keyboard_report_test: keyboard_report_test.c ../main/keyboard_report.c ../main/keyboard_report.h
 	$(CC) $(CFLAGS) keyboard_report_test.c ../main/keyboard_report.c -o $@
@@ -52,8 +52,8 @@ bt_scan_test: bt_scan_test.c ../main/bt_scan.c ../main/bt_scan.h
 bt_conn_test: bt_conn_test.c ../main/bt_conn.c ../main/keyboard_report.c ../main/pointer_report.c mocks/mock_nvs.c mocks/mock_bt_stubs.c
 	$(CC) $(CFLAGS) -DDISABLE_BT_CONN_MOCKS bt_conn_test.c ../main/bt_conn.c ../main/keyboard_report.c ../main/pointer_report.c mocks/mock_nvs.c mocks/mock_bt_stubs.c -o $@
 
-ble_hid_test: ble_hid_test.c ../main/ble_hid.c ../main/keyboard_report.c
-	$(CC) $(CFLAGS) ble_hid_test.c ../main/ble_hid.c ../main/keyboard_report.c -o $@
+ble_hid_test: ble_hid_test.c ../main/ble_hid.c ../main/keyboard_report.c ../main/hid_open.c ../main/hid_open.h
+	$(CC) $(CFLAGS) ble_hid_test.c ../main/ble_hid.c ../main/keyboard_report.c ../main/hid_open.c -o $@
 
 test: $(TEST_BINS)
 	@echo "========================================================="

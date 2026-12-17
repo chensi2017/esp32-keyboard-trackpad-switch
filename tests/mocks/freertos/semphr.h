@@ -23,6 +23,7 @@ static inline BaseType_t xSemaphoreTake(SemaphoreHandle_t xSemaphore, TickType_t
     (void)xBlockTime;
     if (xSemaphore == NULL) return pdFAIL;
     mock_semaphore_t *sem = (mock_semaphore_t *)xSemaphore;
+    if (sem->locked && xBlockTime == 0) return pdFALSE;
     sem->locked = 1;
     return pdTRUE;
 }
