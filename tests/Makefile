@@ -4,6 +4,8 @@ CC      ?= gcc
 CFLAGS  ?= -Wall -Wextra -Werror -Wno-missing-braces -I mocks -I ../main
 
 TEST_BINS = \
+    battery_monitor_test \
+    hid_readiness_test \
     side_switch_test \
     mouse_report_test \
     keyboard_switch_test \
@@ -18,6 +20,12 @@ TEST_BINS = \
     ble_hid_test
 
 all: $(TEST_BINS)
+
+battery_monitor_test: battery_monitor_test.c ../main/battery_monitor.c ../main/battery_monitor.h
+	$(CC) $(CFLAGS) battery_monitor_test.c -o $@
+
+hid_readiness_test: hid_readiness_test.c ../main/ble_hid.c ../main/hid_open.c ../main/keyboard_report.c
+	$(CC) $(CFLAGS) hid_readiness_test.c ../main/hid_open.c ../main/keyboard_report.c -o $@
 
 side_switch_test: side_switch_test.c ../main/side_switch.c
 	$(CC) $(CFLAGS) side_switch_test.c ../main/side_switch.c -o $@
@@ -59,6 +67,8 @@ test: $(TEST_BINS)
 	@echo "========================================================="
 	@echo " Running All Unit Test Suites"
 	@echo "========================================================="
+	@./battery_monitor_test
+	@./hid_readiness_test
 	@./side_switch_test
 	@./mouse_report_test
 	@./keyboard_report_test

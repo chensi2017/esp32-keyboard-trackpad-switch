@@ -15,6 +15,7 @@
 #include "local_control.h"
 #include "ble_scan.h"
 #include "trackpad_link.h"
+#include "battery_monitor.h"
 
 static const char *TAG = "control";
 static QueueHandle_t switch_requests;
@@ -39,6 +40,7 @@ static esp_err_t activate(int slot)
 static void status(void)
 {
     ble_hid_log_status();
+    battery_monitor_log_status();
     bt_conn_status_t upstream;
     bt_conn_get_status(&upstream);
     int8_t slot;
@@ -76,6 +78,11 @@ static void command(const char *line)
     }
     else if (strcmp(line, "stop") == 0) err = bt_scan_stop();
     else if (strcmp(line, "status") == 0) status();
+    else if (strcmp(line, "battery") == 0) {
+        battery_monitor_refresh();
+        battery_monitor_log_status();
+        ESP_LOGI(TAG, "Battery refresh queued; fresh percentages will be logged asynchronously");
+    }
     else if (strcmp(line, "describe") == 0) err = bt_conn_describe();
     else if (strcmp(line, "trackpad-off") == 0) err = trackpad_link_disable();
     else if (strcmp(line, "slot 0") == 0) err = activate(0);
@@ -107,7 +114,7 @@ static void command(const char *line)
             }
         }
     } else {
-        ESP_LOGI(TAG, "Commands: scan | stop | devices | connect aa:bb:cc:dd:ee:ff | status | slot 0 | slot 1 | disconnect");
+        ESP_LOGI(TAG, "Commands: scan | stop | devices | connect aa:bb:cc:dd:ee:ff | status | battery | slot 0 | slot 1 | disconnect");
     }
     if (err != ESP_OK) ESP_LOGE(TAG, "Command failed: %s", esp_err_to_name(err));
     ESP_LOGI(TAG, "COMMAND DONE");

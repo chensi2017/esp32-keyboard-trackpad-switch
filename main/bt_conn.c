@@ -45,6 +45,7 @@
 #include "esp_gattc_api.h"
 #include "trackpad_link.h"
 #include "hid_open.h"
+#include "battery_monitor.h"
 #endif
 #include "ble_hid.h"
 #include "nvs_flash.h"
@@ -440,6 +441,15 @@ static void conn_retry_task(void *arg)
  * esp_hidh 事件回调。OPEN / CLOSE / INPUT 都从这里来。
  * 注意：运行在 esp_hidh 自己创建的事件任务里，不要做耗时操作。
  */
+#ifdef ESP_PLATFORM
+static void bridge_gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t iface,
+                            esp_ble_gattc_cb_param_t *param)
+{
+    if (!battery_monitor_gattc_event(event, iface, param))
+        esp_hidh_gattc_event_handler(event, iface, param);
+}
+#endif
+
 static void hidh_cb(void *handler_args, esp_event_base_t base,
                     int32_t id, void *event_data)
 {
@@ -523,6 +533,9 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
         s_user_disconnect = false;
         xSemaphoreGive(s_lock);
         upstream_save(bda_str);
+#ifdef ESP_PLATFORM
+        battery_monitor_attach(BATTERY_KEYBOARD, bda, name, s_transport==ESP_HID_TRANSPORT_BLE);
+#endif
 
         /* 连接建立后：主动拉一次电池快照，并把 Mac 当前的 Caps Lock 状态
          * 同步回写，保证重连后指示灯和电量立即正确。 */
@@ -677,6 +690,9 @@ static void hidh_cb(void *handler_args, esp_event_base_t base,
             /* The ESP-IDF HID event wrapper releases the closed device. */
             break;
         }
+#ifdef ESP_PLATFORM
+        battery_monitor_detach(BATTERY_KEYBOARD);
+#endif
         /* 连接关闭：旧设备此刻才真正从 HID Host 注销 */
         bool reopen = false;
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -837,9 +853,11 @@ esp_err_t bt_conn_init(void)
 #ifdef ESP_PLATFORM
     ret = bridge_hid_open_init();
     if (ret != ESP_OK) return ret;
+    ret = battery_monitor_init();
+    if (ret != ESP_OK) return ret;
     ret = trackpad_link_init();
     if (ret != ESP_OK) return ret;
-    ret = esp_ble_gattc_register_callback(esp_hidh_gattc_event_handler);
+    ret = esp_ble_gattc_register_callback(bridge_gattc_cb);
     if (ret != ESP_OK) return ret;
 #endif
     ret = esp_hidh_init(&cfg);

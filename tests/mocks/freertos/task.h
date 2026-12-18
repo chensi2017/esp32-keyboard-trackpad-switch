@@ -7,6 +7,11 @@ extern "C" {
 #endif
 
 typedef void (*TaskFunction_t)(void *);
+#ifdef TEST_BATTERY_CLOCK
+#define portTICK_PERIOD_MS 1
+static TickType_t mock_battery_ticks;
+static inline TickType_t xTaskGetTickCount(void) { return mock_battery_ticks; }
+#endif
 
 static inline BaseType_t xTaskCreate(TaskFunction_t pxTaskCode,
                                      const char * const pcName,

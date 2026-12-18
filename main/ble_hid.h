@@ -49,7 +49,7 @@ void ble_hid_keyboard_report(const uint8_t report[BLE_HID_KEYBOARD_REPORT_LEN]);
 
 /* Seven-byte relative mouse report: five buttons, signed 16-bit X/Y, wheel/pan.
  * Returns true when queued for transfer; completion is asynchronous.
- * Returns false while disconnected, unauthenticated or switching slots. */
+ * Returns false while disconnected, unauthenticated, awaiting HID setup or switching slots. */
 bool ble_hid_pointer_report(const uint8_t report[7]);
 
 /*

@@ -6,6 +6,7 @@
 /* ESP-IDF BLE HID discovery shares a read buffer and completion semaphore. */
 static SemaphoreHandle_t ble_discovery_lock;
 static atomic_bool radio_paused;
+bool bridge_hid_radio_is_paused(void) { return atomic_load(&radio_paused); }
 void bridge_hid_radio_pause(bool paused) { atomic_store(&radio_paused, paused); }
 bool bridge_hid_radio_try_lock(void)
 { return ble_discovery_lock && xSemaphoreTake(ble_discovery_lock, 0) == pdTRUE; }

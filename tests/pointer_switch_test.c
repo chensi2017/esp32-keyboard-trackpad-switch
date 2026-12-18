@@ -16,13 +16,29 @@ void test_capture_hid(size_t id, const uint8_t *data, size_t length)
     sent++;
 }
 
+static void configure_hid(void)
+{
+    uint8_t leds=0;
+    esp_hidd_event_data_t event={0};
+    event.output.report_id=1; event.output.length=1; event.output.data=&leds;
+    unsigned saved=sent;
+    hidd_cb(NULL,NULL,ESP_HIDD_OUTPUT_EVENT,&event);
+    assert(s_input_ready);
+    /* Initial releases are tested separately; retain this suite's send indexes. */
+    while (input_pump(0)) {}
+    sent=saved;
+}
+
 static void connect_and_authenticate(void)
 {
+    /* A physical reconnect follows completion of the requested identity. */
+    s_identity_requested=false; s_pending_identity=0xff;
     esp_hidd_event_data_t data = {0};
     hidd_cb(NULL, NULL, ESP_HIDD_CONNECT_EVENT, &data);
     esp_ble_gap_cb_param_t gap = {0};
     gap.ble_security.auth_cmpl.success = true;
     ble_gap_cb(ESP_GAP_BLE_AUTH_CMPL_EVT, &gap);
+    configure_hid();
 }
 
 int main(void)
@@ -62,6 +78,7 @@ int main(void)
     ble_gap_cb(ESP_GAP_BLE_AUTH_CMPL_EVT, &gap);
     assert(!ble_hid_pointer_report(pointer));
     hidd_cb(NULL, NULL, ESP_HIDD_CONNECT_EVENT, &data);
+    configure_hid();
     assert(ble_hid_pointer_report(pointer));
     assert(input_pump(0));
     assert(sent == 5 && ids[4] == 2);

@@ -8,3 +8,5 @@ esp_hidh_dev_t *bridge_hid_open(uint8_t *bda, esp_hid_transport_t transport, uin
 void bridge_hid_radio_pause(bool paused);
 bool bridge_hid_radio_try_lock(void);
 void bridge_hid_radio_unlock(void);
+
+bool bridge_hid_radio_is_paused(void);

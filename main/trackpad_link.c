@@ -14,6 +14,7 @@
 #include "trackpad_link.h"
 #ifdef ESP_PLATFORM
 #include "hid_open.h"
+#include "battery_monitor.h"
 #endif
 
 static const char *TAG = "pointer";
@@ -177,6 +178,9 @@ esp_err_t trackpad_link_disable(void)
     device = NULL;
     buttons = 0;
     xSemaphoreGive(lock);
+#ifdef ESP_PLATFORM
+    battery_monitor_detach(BATTERY_POINTER);
+#endif
     const uint8_t released[7] = {0};
     ble_hid_pointer_report(released);
     if (old) esp_hidh_dev_close(old);
@@ -242,9 +246,16 @@ bool trackpad_link_hid_event(esp_hidh_event_t event, esp_hidh_event_data_t *para
         waiting_for_release = false;
         if (valid) status.connections++;
         xSemaphoreGive(lock);
+#ifdef ESP_PLATFORM
+        if (valid) battery_monitor_attach(BATTERY_POINTER, esp_hidh_dev_bda_get(dev), name,
+                                          transport==ESP_HID_TRANSPORT_BLE);
+#endif
         ESP_LOGI(TAG, "Pointer opened valid=%d status=%s", valid, esp_err_to_name(param->open.status));
         if (!valid && param->open.status == ESP_OK) esp_hidh_dev_close(dev);
     } else if (event == ESP_HIDH_CLOSE_EVENT) {
+#ifdef ESP_PLATFORM
+        battery_monitor_detach(BATTERY_POINTER);
+#endif
         xSemaphoreTake(lock, portMAX_DELAY);
         device = NULL;
         maus_side_enabled = false;

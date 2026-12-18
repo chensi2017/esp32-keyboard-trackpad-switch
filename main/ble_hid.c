@@ -84,6 +84,45 @@ static bool s_advertising = false;
 static bool s_connected = false;
 static bool s_authenticated = false;
 static bool s_input_suspended = false;
+static bool s_hid_configured, s_input_ready, s_transport_seen;
+static uint8_t s_subscription_mask;
+static uint16_t s_input_ccc[3];
+static uint32_t s_connected_ms, s_authenticated_ms, s_first_error_ms, s_last_error_ms, s_last_success_ms;
+static uint32_t s_conf_errors;
+static bool s_congested;
+static uint32_t s_error_window, s_auto_recoveries;
+static unsigned s_recovery_streak;
+static uint32_t link_now_ms(void)
+{
+#ifdef ESP_PLATFORM
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+#else
+    return 0;
+#endif
+}
+static void reset_hid_readiness_locked(void)
+{
+    s_hid_configured = s_input_ready = false;
+    s_subscription_mask = 0;
+    s_congested = false;
+    s_connected_ms = link_now_ms();
+    s_error_window = 0;
+}
+static void update_hid_readiness_locked(void)
+{
+    if (!s_input_ready && s_connected && s_authenticated && !s_input_suspended && s_hid_configured) {
+        /* Release both reports before admitting fresh input in this session. */
+        input_frame_t zero = {.generation=s_input_generation, .id=1, .length=11};
+        if (s_input_queue) {
+            xQueueReset(s_input_queue);
+            xQueueSend(s_input_queue, &zero, 0);
+            zero.id=2; zero.length=7;
+            xQueueSend(s_input_queue, &zero, 0);
+        }
+        s_input_ready = true;
+        ESP_LOGI(TAG, "Mac HID input ready (subscriptions=0x%02x)", s_subscription_mask);
+    }
+}
 
 /* 当前连接信息与"活动目标"策略 */
 static esp_gatt_if_t s_gatts_if = ESP_GATT_IF_NONE;
@@ -574,10 +613,38 @@ static void radio_maintenance_step(void)
         if (resume) bridge_hid_radio_pause(false);
     }
 }
+static void link_health_step(uint32_t now)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool connected = s_connected && !s_input_suspended && !s_identity_requested;
+    bool init_stalled = connected && !s_input_ready &&
+        (s_authenticated ? (uint32_t)(now-s_authenticated_ms) >= 5000u :
+                           (uint32_t)(now-s_connected_ms) >= 10000u);
+    bool tx_stalled = connected && s_input_ready && s_error_window >= 8 &&
+        (uint32_t)(now-s_first_error_ms) >= 1500 && (uint32_t)(now-s_last_error_ms) < 1000;
+    if (s_input_ready && s_error_window && (uint32_t)(now-s_last_error_ms) >= 1000 &&
+        (int32_t)(s_last_success_ms-s_last_error_ms) > 0) s_error_window=0;
+    if (s_input_ready && (uint32_t)(now-s_connected_ms) >= 30000 && !s_error_window)
+        s_recovery_streak=0;
+    bool recover = (init_stalled || tx_stalled) && s_recovery_streak < 3;
+    if (recover) {
+        s_recovery_streak++; s_auto_recoveries++;
+        s_input_ready=false; s_input_suspended=true;
+        s_input_generation++;
+        if (s_input_queue) xQueueReset(s_input_queue);
+    }
+    xSemaphoreGive(s_lock);
+    if (recover) {
+        ESP_LOGW(TAG, "Recovering current Mac link: %s (attempt %u/3)",
+                 init_stalled ? "HID setup did not complete" : "persistent input send failure", s_recovery_streak);
+        ble_hid_disconnect();
+    }
+}
 static void radio_task(void *arg)
 {
     (void)arg;
     for (;;) {
+        link_health_step(link_now_ms());
         radio_maintenance_step();
         vTaskDelay(pdMS_TO_TICKS(250));
     }
@@ -597,8 +664,10 @@ esp_err_t ble_hid_switch_slot(uint8_t slot)
     bool release;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     connected = s_connected;
-    release = s_connected && s_authenticated && s_hid_dev != NULL;
+    release = s_connected && s_authenticated && s_input_ready && s_hid_dev != NULL;
     s_input_suspended = true;
+    s_input_ready = false;
+    s_recovery_streak = 0;
     s_input_generation++;
     if (s_input_queue) xQueueReset(s_input_queue);
     s_slot_selected = true;
@@ -728,6 +797,31 @@ static void capture_battery_level_handle(const esp_ble_gatts_cb_param_t *param)
              (unsigned)s_battery_level_handle);
 }
 
+static void capture_hid_input_handles(const esp_ble_gatts_cb_param_t *param)
+{
+#ifdef ESP_PLATFORM
+    if (param->add_attr_tab.status != ESP_GATT_OK ||
+        param->add_attr_tab.svc_uuid.len != ESP_UUID_LEN_16 ||
+        param->add_attr_tab.svc_uuid.uuid.uuid16 != ESP_GATT_UUID_HID_SVC) return;
+    uint16_t *handles=param->add_attr_tab.handles;
+    if (!handles) return;
+    for (unsigned i=3; i<param->add_attr_tab.num_handle; i++) {
+        const uint8_t *ref=NULL, *ccc=NULL; uint16_t nr=0, nc=0;
+        if (esp_ble_gatts_get_attr_value(handles[i], &nr, &ref) != ESP_GATT_OK ||
+            nr != 2 || !ref || ref[1] != 1 || ref[0] < 1 || ref[0] > 2) continue;
+        /* Our SDK-built HID table places each input Report Reference directly
+         * after its CCC. Characteristic declarations cannot be read through
+         * get_attr_value, so identify our two unique input references here. */
+        if (esp_ble_gatts_get_attr_value(handles[i-1], &nc, &ccc) != ESP_GATT_OK ||
+            (nc != 0 && nc != 2)) continue;
+        s_input_ccc[ref[0]]=handles[i-1];
+        ESP_LOGI(TAG,"HID input report %u CCC handle=%u",ref[0],handles[i-1]);
+    }
+#else
+    (void)param;
+#endif
+}
+
 /* GATTS 事件回调：转发给 esp_hidd，顺带改写 PnP 来源、执行活动目标策略 */
 static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
                      esp_ble_gatts_cb_param_t *param)
@@ -742,6 +836,7 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
     if (event == ESP_GATTS_CREAT_ATTR_TAB_EVT) {
         rewrite_pnp_id_source(param);
         capture_battery_level_handle(param);
+        capture_hid_input_handles(param);
     }
 
     if (event == ESP_GATTS_CONNECT_EVT) {
@@ -749,6 +844,14 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         bda_to_str(param->connect.remote_bda, bda, sizeof(bda));
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool fresh = !s_conn_bda[0] || s_conn_id != param->connect.conn_id ||
+                     memcmp(s_conn_raw_bda,param->connect.remote_bda,6);
+        s_transport_seen=true;
+        if (fresh) {
+            reset_hid_readiness_locked();
+            s_input_generation++;
+            if (s_input_queue) xQueueReset(s_input_queue);
+        }
         s_gatts_if = gatts_if;
         s_conn_id = param->connect.conn_id;
         memcpy(s_conn_raw_bda, param->connect.remote_bda, ESP_BD_ADDR_LEN);
@@ -764,6 +867,7 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         xSemaphoreTake(s_lock, portMAX_DELAY);
         was_connected = (s_conn_bda[0] != '\0');
         s_conn_bda[0] = '\0';
+        s_input_ready=false;
         s_last_disconnect_reason = reason;
         if (reason != 0) {
             snprintf(s_last_disconnect_reason_str, sizeof(s_last_disconnect_reason_str),
@@ -776,7 +880,38 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
         }
     }
 
+    if (event == ESP_GATTS_WRITE_EVT && param->write.conn_id == s_conn_id && !param->write.is_prep &&
+        param->write.len == 2) {
+        for (unsigned id=1;id<=2;id++) if (s_input_ccc[id] && param->write.handle == s_input_ccc[id]) {
+            bool enabled=(param->write.value[0]&3)!=0;
+            xSemaphoreTake(s_lock,portMAX_DELAY);
+            if (enabled) s_subscription_mask |= 1u << (id-1);
+            else { s_subscription_mask &= ~(1u << (id-1)); s_input_ready=false; s_hid_configured=false; }
+            if (s_subscription_mask == 3) s_hid_configured=true;
+            xSemaphoreGive(s_lock);
+            ESP_LOGI(TAG,"HID subscription conn=%u report=%u enabled=%d",param->write.conn_id,id,enabled);
+        }
+    }
+    if (event == ESP_GATTS_CONF_EVT && param->conf.conn_id == s_conn_id && param->conf.status != ESP_GATT_OK) {
+        xSemaphoreTake(s_lock,portMAX_DELAY);
+        s_conf_errors++;
+        if (!s_error_window) s_first_error_ms=link_now_ms();
+        s_error_window++; s_last_error_ms=link_now_ms();
+        xSemaphoreGive(s_lock);
+        ESP_LOGW(TAG,"Input completion error conn=%u status=0x%02x",param->conf.conn_id,param->conf.status);
+    }
+    if (event == ESP_GATTS_CONGEST_EVT && param->congest.conn_id == s_conn_id) {
+        xSemaphoreTake(s_lock,portMAX_DELAY);
+        s_congested=param->congest.congested;
+        xSemaphoreGive(s_lock);
+        ESP_LOGI(TAG,"Mac input congestion=%d",param->congest.congested);
+    }
     esp_hidd_gatts_event_handler(event, gatts_if, param);
+    if (event == ESP_GATTS_WRITE_EVT) {
+        xSemaphoreTake(s_lock,portMAX_DELAY);
+        update_hid_readiness_locked();
+        xSemaphoreGive(s_lock);
+    }
 }
 
 /* BLE GAP 事件回调：广播就绪与安全配对 */
@@ -871,7 +1006,9 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
             bda_to_str(param->ble_security.auth_cmpl.bd_addr, bda, sizeof(bda));
             xSemaphoreTake(s_lock, portMAX_DELAY);
             s_authenticated = true;
-            s_input_suspended = false;
+            s_authenticated_ms = link_now_ms();
+            s_input_suspended = s_identity_requested;
+            update_hid_readiness_locked();
             ble_hid_peer_callback_t cb = s_peer_cb;
             xSemaphoreGive(s_lock);
             ESP_LOGI(TAG, "Pairing complete with %s, bond stored", bda);
@@ -909,7 +1046,9 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
 
     case ESP_HIDD_CONNECT_EVENT:
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (!s_transport_seen) reset_hid_readiness_locked();
         s_connected = true;
+        update_hid_readiness_locked();
         s_advertising = false;
         /* Bonded Macs can finish GAP authentication before the HID event
          * task receives CONNECT. DISCONNECT already clears authentication;
@@ -940,6 +1079,8 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
             if (decoded) {
                 xSemaphoreTake(s_lock, portMAX_DELAY);
                 s_keyboard_leds = leds;
+                s_hid_configured = true;
+                update_hid_readiness_locked();
                 cb = s_led_cb;
                 ctx = s_led_cb_ctx;
                 xSemaphoreGive(s_lock);
@@ -968,6 +1109,7 @@ static void hidd_cb(void *handler_args, esp_event_base_t base, int32_t id,
         s_connected = false;
         s_switch_disconnect_issued = false;
         s_authenticated = false;
+        reset_hid_readiness_locked();
         s_input_generation++;
         if (s_input_queue) xQueueReset(s_input_queue);
         s_keyboard_leds = 0;
@@ -1006,7 +1148,7 @@ static esp_err_t transmit_input_generation(uint8_t id, const uint8_t *report, si
      * after taking the transmit lock so queued old input cannot follow release. */
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool can_send = s_connected && s_authenticated && (!s_input_suspended || releasing) &&
+    bool can_send = s_connected && s_authenticated && (s_input_ready || releasing) && (!s_input_suspended || releasing) &&
                     (releasing || generation == s_input_generation);
     s_tx_busy = can_send;
     xSemaphoreGive(s_lock);
@@ -1014,8 +1156,12 @@ static esp_err_t transmit_input_generation(uint8_t id, const uint8_t *report, si
                             : ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_tx_busy = false;
-    if (ret == ESP_OK) s_tx_sent++;
-    else if (can_send) s_tx_errors++;
+    if (ret == ESP_OK) { s_tx_sent++; s_last_success_ms=link_now_ms(); }
+    else if (can_send) {
+        s_tx_errors++;
+        if (!s_error_window) s_first_error_ms=link_now_ms();
+        s_error_window++; s_last_error_ms=link_now_ms();
+    }
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_tx_lock);
     return ret;
@@ -1033,7 +1179,7 @@ static bool enqueue_input(uint8_t id, const uint8_t *data, size_t length)
 {
     if (!data || !s_input_queue || length > 11) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool accepted = s_connected && s_authenticated && !s_input_suspended;
+    bool accepted = s_connected && s_authenticated && s_input_ready && !s_input_suspended;
     if (accepted) {
         input_frame_t frame = {.generation=s_input_generation, .id=id, .length=length};
         memcpy(frame.data, data, length);
@@ -1404,5 +1550,7 @@ void ble_hid_log_status(void)
     ESP_LOGI(TAG, "LINK connected=%d authenticated=%d suspended=%d advertising=%d starting=%d identity_pending=%d radio_owned=%d tx_busy=%d sent=%" PRIu32 " errors=%" PRIu32 " overflows=%" PRIu32,
              s_connected, s_authenticated, s_input_suspended, s_advertising, s_adv_starting,
              s_identity_requested, s_radio_owned, s_tx_busy, s_tx_sent, s_tx_errors, s_queue_overflows);
+    ESP_LOGI(TAG,"HID ready=%d configured=%d subscriptions=0x%02x ccc=%u/%u congested=%d conf_errors=%" PRIu32 " error_window=%" PRIu32 " auto_recoveries=%" PRIu32,
+             s_input_ready,s_hid_configured,s_subscription_mask,s_input_ccc[1],s_input_ccc[2],s_congested,s_conf_errors,s_error_window,s_auto_recoveries);
     xSemaphoreGive(s_lock);
 }

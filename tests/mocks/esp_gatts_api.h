@@ -70,6 +70,9 @@ typedef enum {
 } esp_gatts_cb_event_t;
 
 typedef union {
+    struct { uint16_t conn_id; esp_gatt_status_t status; } conf;
+    struct { uint16_t conn_id; bool congested; } congest;
+    struct { uint16_t conn_id, handle, len; bool is_prep; uint8_t *value; } write;
     struct gatts_connect_evt_param {
         uint16_t conn_id;
         esp_bd_addr_t remote_bda;
